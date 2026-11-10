@@ -4,6 +4,21 @@ All crates share one version. `mdroots` (the library) and `mdroots-cli` (the
 `mdroots` binary) are the public crates; the `mdroots-*` crates they depend
 on are internal and pinned to the exact version.
 
+## 0.4.1
+
+- **Smaller, slightly faster binary**: releases build with fat LTO, one
+  codegen unit and stripped symbols. The `mdroots` binary is 29–31%
+  smaller (Linux x86_64 9.8 → 6.9 MB, macOS arm64 8.4 → 5.8 MB) and
+  notebook-wide answers at 10,000 notes about 3% faster. No library or CLI
+  changes.
+- **New benchmark numbers** in the README and
+  [docs/research/benchmark.md](docs/research/benchmark.md), from a Linux
+  x86_64 VM (peak RSS for memory; the macOS `phys_footprint` run is kept
+  as history).
+- `bench/lspbench.py`: the broken-link time waits for the error, not the
+  first diagnostics (mdroots publishes a hint first), and `footprint` runs
+  on macOS only, so Linux runs no longer report every server as failed.
+
 ## 0.4.0
 
 - **Quick fixes** (`mdroots lsp` code actions) for link diagnostics: a
