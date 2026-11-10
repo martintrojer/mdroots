@@ -17,11 +17,15 @@ Numbers differ on another machine or load.
 
 | | |
 |---|---|
-| mdroots | 0.2.9, release build of commit 644c8ec, rustc 1.98.0 |
-| zk | 0.15.6 |
+| mdroots | release build of commit 3fecfee (0.4.0 source with the 0.4.1 release profile), rustc 1.99.1 |
+| zk | 0.15.7 |
 | marksman | 2026-02-08 |
-| machine | Apple M4 Max, 16 cores, 64 GB RAM, macOS 27.0.1, APFS |
-| harness | Python 3.14.7 |
+| machine | AMD EPYC Genoa VM, 96 vCPUs, 235 GB RAM, CentOS Stream 9, Linux 6.16, btrfs |
+| harness | Python 3.12.16 |
+
+Linux has no `phys_footprint`, so memory is peak RSS here. The earlier
+macOS run, with `phys_footprint`, is summarised under
+[Earlier run on macOS](#earlier-run-on-macos-029).
 
 ## Notebooks
 
@@ -57,6 +61,11 @@ on line 23, and a bare `[[` on line 25, where completion is requested.
   shutdown.
 * Each run ends with a clean `shutdown`/`exit`, so mdroots persists its
   cache.
+* The broken-link time waits (up to 5 s) for an error on the probe line,
+  not for the first diagnostics: mdroots publishes a "not in indexed set"
+  hint before its root loads, then the error. Before 0.4.1 the harness
+  stopped at the first set; on macOS the error came first, on a faster
+  Linux box the hint did.
 
 `bench/compare/run.py` runs 5 rounds per size. Each round runs every config
 once, interleaved, after warming the page cache by reading every note:
@@ -78,43 +87,41 @@ once, interleaved, after warming the page cache by reading every note:
 
 | measure | mdroots cold | mdroots warm | zk (indexed) | zk (no index) | marksman |
 |---|---|---|---|---|---|
-| `initialize` response | 10 ms [9–38] | 10 ms [8–16] | 31 ms [31–35] | 2.02 s [1.99–2.12] | 969 ms [961–1259] |
-| first definition (correct target) | 15 ms [10–39] | 10 ms [9–17] | 32 ms [32–36] | 2.02 s [1.99–2.12] | 985 ms [977–1279] |
-| first non-empty completion | 15 ms [10–39] | 11 ms [9–17] | 40 ms [40–46] | 2.03 s [2.00–2.13] | 1000 ms [993–1296] |
-| first full completion (≥10 items) | 323 ms [286–3446] | 63 ms [61–70] | 40 ms [40–46] | 2.03 s [2.00–2.13] | 1000 ms [993–1296] |
-| first documentSymbol | 16 ms [10–40] | 11 ms [9–17] | not supported | not supported | 1.00 s [1.00–1.30] |
-| first workspaceSymbol ("Note 12") | 331 ms [294–3454] | 71 ms [69–78] | not supported | not supported | 1.01 s [1.01–1.31] |
-| broken-link error on open page | 318 ms [280–3440] | 58 ms [56–65] | 33 ms [33–37] | 2.02 s [1.99–2.12] | 1.25 s [1.24–1.55] |
+| `initialize` response | 4 ms [3–4] | 2 ms [2–2] | 49 ms [47–50] | 990 ms [968–993] | 1.75 s [1.74–1.81] |
+| first definition (correct target) | 4 ms [4–5] | 3 ms [3–3] | 50 ms [48–52] | 991 ms [970–994] | 1.79 s [1.78–1.85] |
+| first non-empty completion | 5 ms [4–5] | 3 ms [3–3] | 65 ms [64–66] | 1.01 s [0.99–1.01] | 1.84 s [1.83–1.90] |
+| first full completion (≥10 items) | 91 ms [91–113] | 69 ms [69–70] | 65 ms [64–66] | 1.01 s [0.99–1.01] | 1.84 s [1.83–1.90] |
+| first documentSymbol | 5 ms [4–5] | 3 ms [3–3] | not supported | not supported | 1.86 s [1.85–1.92] |
+| first workspaceSymbol ("Note 12") | 95 ms [94–118] | 73 ms [72–73] | not supported | not supported | 1.89 s [1.88–1.95] |
+| broken-link error on open page | 86 ms [86–106] | 64 ms [64–64] | 53 ms [50–54] | 993 ms [971–995] | 2.15 s [2.14–2.21] |
 | diagnostics on probe page (count) | 1 | 1 | 1 | 1 | 1 |
 | files with published diagnostics | 1 | 1 | 1 | 1 | 112 |
-| peak RSS (sampled 20 ms) | 26 MB [26–26] | 25 MB [25–25] | 37 MB [36–37] | 44 MB [44–45] | 139 MB [133–139] |
-| phys_footprint at end | 17 MB [17–18] | 17 MB [17–17] | 25 MB [24–26] | 32 MB [29–32] | 105 MB [100–106] |
-| phys_footprint_peak | 17 MB [17–18] | 17 MB [17–17] | 25 MB [24–26] | 32 MB [30–32] | 105 MB [100–106] |
-| `zk index` from scratch | | | 1.51 s [1.45–1.66] | | |
-| `zk index` no-op | | | 36 ms [33–62] | | |
+| peak RSS (sampled 20 ms) | 15 MB [15–15] | 15 MB [15–15] | 35 MB [35–36] | 62 MB [59–62] | 122 MB [122–123] |
+| `zk index` from scratch | | | 990 ms [975–1003] | | |
+| `zk index` no-op | | | 50 ms [50–52] | | |
 
 ### 10,000 notes (median [min–max] of 5 runs; times are ms since spawn)
 
 | measure | mdroots cold | mdroots warm | zk (indexed) | zk (no index) | marksman |
 |---|---|---|---|---|---|
-| `initialize` response | 23 ms [8–62] | 8 ms [7–13] | 202 ms [200–212] | 124.51 s [116.71–167.58] | 4.64 s [4.57–5.29] |
-| first definition (correct target) | 23 ms [10–64] | 9 ms [8–14] | 203 ms [201–213] | 124.51 s [116.72–167.58] | 4.65 s [4.58–5.31] |
-| first non-empty completion | 24 ms [10–64] | 9 ms [8–14] | 287 ms [284–296] | 124.60 s [116.81–167.66] | 4.67 s [4.60–5.32] |
-| first full completion (≥10 items) | 2.30 s [2.25–30.87] | 422 ms [406–427] | 287 ms [284–296] | 124.60 s [116.81–167.66] | 4.67 s [4.60–5.32] |
-| first documentSymbol | 24 ms [10–64] | 9 ms [8–14] | not supported | not supported | 4.69 s [4.61–5.33] |
-| first workspaceSymbol ("Note 12") | 2.38 s [2.33–30.95] | 504 ms [494–518] | not supported | not supported | 4.73 s [4.65–5.38] |
-| broken-link error on open page | 2.26 s [2.21–30.82] | 379 ms [363–382] | 215 ms [213–226] | 124.53 s [116.73–167.59] | 5.23 s [5.16–5.87] |
+| `initialize` response | 4 ms [4–8] | 2 ms [2–2] | 338 ms [337–344] | 76.38 s [75.88–77.56] | 5.36 s [5.27–8.34] |
+| first definition (correct target) | 5 ms [4–9] | 3 ms [3–3] | 339 ms [338–346] | 76.38 s [75.88–77.57] | 5.41 s [5.32–8.39] |
+| first non-empty completion | 5 ms [4–9] | 3 ms [3–3] | 480 ms [474–489] | 76.54 s [76.03–77.72] | 5.45 s [5.36–8.44] |
+| first full completion (≥10 items) | 846 ms [820–897] | 546 ms [541–821] | 480 ms [474–489] | 76.54 s [76.03–77.72] | 5.45 s [5.36–8.44] |
+| first documentSymbol | 5 ms [4–9] | 3 ms [3–3] | not supported | not supported | 5.47 s [5.38–8.46] |
+| first workspaceSymbol ("Note 12") | 884 ms [857–942] | 582 ms [579–861] | not supported | not supported | 5.59 s [5.50–8.58] |
+| broken-link error on open page | 791 ms [765–832] | 490 ms [487–764] | 348 ms [348–355] | 76.39 s [75.89–77.58] | 6.24 s [6.15–9.23] |
 | diagnostics on probe page (count) | 1 | 1 | 1 | 1 | 1 |
-| files with published diagnostics | 1 | 1 | 1 | 1 | 1005/1013/1015 |
-| peak RSS (sampled 20 ms) | 117 MB [117–118] | 118 MB [118–118] | 85 MB [84–88] | 122 MB [114–134] | 350 MB [350–355] |
-| phys_footprint at end | 92 MB [92–92] | 92 MB [92–92] | 67 MB [46–68] | 69 MB [59–79] | 317 MB [317–322] |
-| phys_footprint_peak | 92 MB [92–93] | 92 MB [92–92] | 68 MB [64–76] | 106 MB [98–118] | 317 MB [317–322] |
-| `zk index` from scratch | | | 97.18 s [95.91–104.58] | | |
-| `zk index` no-op | | | 213 ms [209–234] | | |
+| files with published diagnostics | 1 | 1 | 1 | 1 | 712/716/730/734 |
+| peak RSS (sampled 20 ms) | 58 MB [58–58] | 58 MB [58–58] | 74 MB [74–76] | 126 MB [121–162] | 336 MB [336–336] |
+| `zk index` from scratch | | | 76.65 s [74.43–76.97] | | |
+| `zk index` no-op | | | 344 ms [336–346] | | |
+
+`report.py` also prints the `phys_footprint` rows; they are empty on Linux
+and left out here.
 
 **Capabilities.** mdroots and marksman advertise all four methods. zk
-0.15.6 lacks documentSymbol and workspace/symbol in its capabilities;
-workspace/symbol returns -32601.
+0.15.7 lacks documentSymbol and workspace/symbol in its capabilities.
 
 **Diagnostics.** All three publish exactly one diagnostic on the probe
 page, line 23 (`[[missing-probe]]`), at error severity:
@@ -123,39 +130,76 @@ page, line 23 (`[[missing-probe]]`), at error severity:
 * zk: "not found"
 * marksman: "Link to non-existent document 'missing-probe'"
 
-marksman also publishes for every file with a broken link: 112 files at 1k,
-1,015 at 10k (the 1,049 broken links sit in 1,015 notes). At 10k two of
-five runs shut down before it finished (1,005 and 1,013 files), hence
-"1005/1013/1015". mdroots and zk publish for open documents only.
+marksman also publishes for every file with a broken link: all 112 at 1k.
+At 10k (1,015 files) every run shut down before it finished, after 712 to
+734 files. mdroots and zk publish for open documents only.
 
 ## Reading the numbers
 
 * **Warm mdroots (its design point):** at 10k, `initialize`, definition
-  and documentSymbol in about 9 ms; full completion 0.42 s,
-  workspaceSymbol 0.50 s, broken-link diagnostic 0.38 s; steady 92 MB
-  phys_footprint.
-* **Indexed zk beats it on index-dependent measures:** at 10k, full
-  completion 287 vs 422 ms, diagnostic 215 vs 379 ms, and less memory
-  (67 vs 92 MB phys_footprint, 85 vs 118 MB RSS). At 1k, completion 40 vs
-  63 ms and diagnostic 33 vs 58 ms, but mdroots uses less memory (17 vs
-  25 MB). mdroots wins `initialize`, definition and documentSymbol,
-  answered from the open file and the cache before the root loads.
-* **mdroots misses its memory target at 10k:** < 35 MB phys_footprint
-  ([ROADMAP §1.3](../ROADMAP.md#1-built-but-not-validated)), set from a
-  3,000-note measurement. 0.2.10 holds 92 MB at 10k and 17 MB at 1k; the
-  later memory work brings that to 60 MB and 14 MB ([Memory](#memory)).
+  and documentSymbol in 2–3 ms; full completion 0.55 s, workspaceSymbol
+  0.58 s, broken-link diagnostic 0.49 s; 58 MB peak RSS.
+* **Indexed zk is faster on index-dependent measures:** at 10k, full
+  completion 480 vs 546 ms, diagnostic 348 vs 490 ms. At 1k they are close
+  (completion 65 vs 69 ms, diagnostic 53 vs 64 ms). mdroots uses less
+  memory at both sizes (peak RSS 58 vs 74 MB at 10k, 15 vs 35 MB at 1k)
+  and wins `initialize`, definition and documentSymbol, answered from the
+  open file and the cache before the root loads.
 * **Cold mdroots vs unindexed zk:** mdroots' notebook-wide results take
-  2.3 s at 10k (median), about 0.32 s at 1k. `zk index` from scratch takes
-  97 s at 10k and 1.5 s at 1k, growing faster than the notebook; `zk lsp`
-  with no index blocks `initialize` until done (125 s at 10k).
-* **marksman:** slowest to a first useful answer (about 1.0 s at 1k,
-  4.6 s at 10k), since it holds every request until the workspace loads;
-  most memory (105 MB at 1k, 317 MB at 10k phys_footprint); low
-  per-request latency once loaded (5–20 ms).
-* **Against the earlier run** (mdroots 0.2.6, load average 13–34): zk and
-  marksman got faster on the quieter machine (`zk index` 112 → 97 s,
-  `zk lsp` with no index 144 → 125 s, marksman about 5%) with tighter
-  ranges. mdroots' medians barely moved. Same conclusions.
+  0.85 s at 10k and 91 ms at 1k. `zk index` from scratch takes 77 s at
+  10k and 1.0 s at 1k, growing faster than the notebook; `zk lsp` with no
+  index blocks `initialize` until done (76 s at 10k).
+* **marksman:** slowest to a first useful answer (1.8 s at 1k, 5.4 s at
+  10k), since it holds every request until the workspace loads; most
+  memory (122 MB at 1k, 336 MB at 10k peak RSS).
+* **Against the macOS run** (different machine and OS, so only the shape
+  compares): index-dependent answers are slower on this VM for both
+  mdroots (warm full completion 422 → 546 ms) and zk (287 → 480 ms), first
+  answers faster (mdroots definition 9 → 3 ms), `zk index` faster (97 →
+  77 s). Same conclusions.
+
+## Release profile (0.4.1)
+
+0.4.1 builds release binaries with fat LTO, one codegen unit and stripped
+symbols. The same source (3fecfee) built with Cargo's default release
+profile and with the new one, on the same machine and notebooks: 7 rounds,
+alternating which build goes first, each a cold then a warm run. Medians,
+[min–max]:
+
+| | default profile | 0.4.1 profile | change |
+|---|---|---|---|
+| binary size, Linux x86_64 | 9.8 MB | 6.9 MB | −29% |
+| binary size, macOS arm64 | 8.4 MB | 5.8 MB | −31% |
+| 10k warm full completion | 578 ms [568–639] | 563 ms [549–623] | −3% |
+| 10k warm broken-link diagnostic | 521 ms [512–565] | 502 ms [494–550] | −4% |
+| 10k cold full completion | 863 ms [842–2293] | 837 ms [827–849] | −3% |
+| 10k cold broken-link diagnostic | 804 ms [787–2231] | 782 ms [771–792] | −3% |
+| 1k warm full completion | 70.5 ms [68.9–89.5] | 69.3 ms [68.7–70.4] | noise |
+| 10k peak RSS | 58.4 MB | 57.7 MB | −1% |
+
+A small, consistent shift at 10k with overlapping ranges; first answers
+(2–5 ms) and 1k results do not move. This was a separate session from the
+tables above, hence 563 vs 546 ms for the same build.
+
+## Earlier run on macOS (0.2.9)
+
+Apple M4 Max, 16 cores, 64 GB RAM, macOS 27.0.1, APFS; mdroots 0.2.9
+(commit 644c8ec), zk 0.15.6, marksman 2026-02-08; same notebooks and
+harness. 10k medians of 5 runs; memory is `phys_footprint` at the end of
+the run:
+
+| 10,000 notes | mdroots warm | mdroots cold | zk (indexed) | zk (no index) | marksman |
+|---|---|---|---|---|---|
+| first definition | 9 ms | 23 ms | 203 ms | 124.5 s | 4.65 s |
+| first full completion | 422 ms | 2.30 s | 287 ms | 124.6 s | 4.67 s |
+| broken-link error | 379 ms | 2.26 s | 215 ms | 124.5 s | 5.23 s |
+| phys_footprint | 92 MB | 92 MB | 67 MB | 69 MB | 317 MB |
+| `zk index` from scratch | | | 97 s | | |
+
+At 1k: mdroots warm full completion 63 ms, diagnostic 58 ms, 17 MB; zk
+(indexed) 40 ms, 33 ms, 25 MB; marksman about 1.0 s, 105 MB. The full
+tables are in this file's history. The memory work below cut mdroots to
+60 MB at 10k and 14 MB at 1k.
 
 ## Memory
 
@@ -178,8 +222,8 @@ completion 2.33 s (2.30), cold diagnostic 2.29 s (2.26). Within noise;
 the first cold run on a fresh notebook was again the slow outlier (30.8 s).
 mdroots first definition: 11 ms warm and cold. zk (indexed) in the same run:
 first definition 207 ms, full completion 290 ms, broken-link diagnostic
-218 ms, phys_footprint 56 MB; `zk index` from scratch 109 s. These are the
-figures in the [README](../../README.md#compared-with-zk-and-marksman).
+218 ms, phys_footprint 56 MB; `zk index` from scratch 109 s. These were the
+README's figures until 0.4.1.
 
 **Where the live heap went at 10k** (a counting global allocator over the
 public API; the probe is not in the repo):
@@ -203,15 +247,20 @@ easily.
 
 ## Caveats
 
-* **Quiet, not idle.** 1-minute load average 5.3–11.9 (mean 7.4) on 16
-  cores, from background monitoring and security daemons; nothing else
-  building. Quote medians; maxima are noisy.
-* **The first cold mdroots run is an outlier.** Round 1 of each size (first
-  launch after generating the notebook) took 3.4 s at 1k (about 0.3 s in
-  rounds 2–5) and 30.9 s at 10k (about 2.3 s) to notebook-wide results.
-  Rounds 2–5 agree; medians use all five. Cause not measured; security
-  daemons scanning the fresh notes and new cache DB are likely. `--work` on
-  an existing work dir reuses the notebooks.
+* **Shared VM, not idle.** A 96-vCPU dev VM with other users; spot checks
+  of the 1-minute load average around the runs ranged from 2 to 12.
+  Nothing else of ours ran. Quote medians; maxima are noisy.
+* **The first cold run can be an outlier.** In the A/B, the first cold
+  10k run took 2.3 s to notebook-wide results (about 0.85 s otherwise);
+  in the main run the first cold 1k run took 113 ms (91 ms). On macOS it
+  was worse (30.9 s at 10k), probably security daemons scanning the fresh
+  notes and cache DB.
+* **Where the work dir lives matters.** With `HOME` pointed into the work
+  dir, mdroots' root discovery walks above it; under a repo or virtual
+  mount it picks lazy mode (2,000 files) and the mdroots columns measure a
+  partial root. A first attempt under `~` on this VM did just that;
+  these numbers are from `/tmp` (`mode: marker`). See
+  [bench/compare](../../bench/compare/README.md).
 * **Synthetic notebook.** Uniform, flat (one directory), random link
   targets, no attachments or nested folders. Real notebooks differ.
 * **"First result" depends on retries:** about ±20 ms of polling
@@ -229,16 +278,14 @@ easily.
   workspaceSymbol. marksman diagnoses the whole workspace up front (more
   work, more memory); mdroots and zk only open files.
 * **Persistence differs.** mdroots warm uses its
-  [SQLite](https://sqlite.org) cache (9.5 MB at 1k, 50 MB at 10k, in the
+  [SQLite](https://sqlite.org) cache (9.4 MB at 1k, 50 MB at 10k, in the
   work dir); zk indexed uses `.zk/notebook.db` in the notebook; marksman
   keeps nothing. Like-for-like: zk (indexed) vs mdroots warm; zk (no index)
   or `zk index` vs mdroots cold; marksman is always cold.
-* **Memory accounting.** RSS includes shared pages; phys_footprint is what
-  macOS charges the process, the better comparison. marksman is .NET, so
-  its numbers include the GC heap and runtime. phys_footprint is a snapshot
-  after all requests; phys_footprint_peak is the kernel's lifetime peak.
-* **Isolation** ([how](../../bench/compare/README.md#isolation)). In this
-  run marksman looked up its user config under the macOS
-  application-support dir; none existed and it created none. Nothing else
-  was written outside the work dir; zk's `.zk/notebook.db` is in the
-  generated notebooks inside it.
+* **Memory accounting.** Peak RSS, sampled every 20 ms, includes shared
+  pages (the binary, shared libraries). marksman is .NET, so its numbers
+  include the GC heap and runtime. RSS and macOS `phys_footprint` are
+  different measures: don't compare across the two runs.
+* **Isolation** ([how](../../bench/compare/README.md#isolation)). `HOME`,
+  the XDG dirs and `TMPDIR` point into the work dir; writes outside it
+  were not audited on Linux (the macOS run found none).

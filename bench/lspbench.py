@@ -28,7 +28,7 @@ items, the others any item. Other statuses: `error:<message>`, `timeout`
 `skipped` (--skip). The run ends with a clean `shutdown` and `exit`, so
 servers that persist state on exit (mdroots) do so.
 """
-import argparse, json, os, queue, re, shlex, subprocess, tempfile, threading, time
+import argparse, json, os, queue, re, shlex, subprocess, sys, tempfile, threading, time
 
 METHODS = {  # short name -> (LSP method, capability key)
     'definition': ('textDocument/definition', 'definitionProvider'),
@@ -203,22 +203,24 @@ for name, x in st.items():
     res[name] = {'status': x['last'], 'tries': x['tries'], 'first_nonempty': x['first']}
 res = {k: res[k] for k in METHODS}
 
-# diagnostics for the open page: wait until a non-empty set arrives (or diag-wait), then 0.5 s more
+# diagnostics for the open page: wait for the broken-link error (or diag-wait), then 0.5 s more.
+# Not just any non-empty set: mdroots publishes a hint before its root loads, then the error.
 end = time.time() + a.diag_wait
-while time.time() < end and not diags.get(uri):
+while time.time() < end and 'diag_t' not in diag_t:
     wait(-1, 0.1)
 wait(-1, 0.5)
 
 fp = {'phys_footprint_mb': None, 'phys_footprint_peak_mb': None}
-try:
-    jf = os.path.join(tempfile.gettempdir(), f'lspbench-fp-{p.pid}.json')
-    subprocess.run(['footprint', '-j', jf, '--noCategories'] + sum((['-p', str(x)] for x in pids()), []),
-                   capture_output=True, timeout=30)
-    d = json.load(open(jf)); os.unlink(jf)
-    fp['phys_footprint_mb'] = round(sum(x['auxiliary']['phys_footprint'] for x in d['processes']) / 2**20, 1)
-    fp['phys_footprint_peak_mb'] = round(sum(x['auxiliary']['phys_footprint_peak'] for x in d['processes']) / 2**20, 1)
-except Exception as e:
-    fp['error'] = str(e)
+if sys.platform == 'darwin':  # footprint is macOS-only; elsewhere the cells stay empty
+    try:
+        jf = os.path.join(tempfile.gettempdir(), f'lspbench-fp-{p.pid}.json')
+        subprocess.run(['footprint', '-j', jf, '--noCategories'] + sum((['-p', str(x)] for x in pids()), []),
+                       capture_output=True, timeout=30)
+        d = json.load(open(jf)); os.unlink(jf)
+        fp['phys_footprint_mb'] = round(sum(x['auxiliary']['phys_footprint'] for x in d['processes']) / 2**20, 1)
+        fp['phys_footprint_peak_mb'] = round(sum(x['auxiliary']['phys_footprint_peak'] for x in d['processes']) / 2**20, 1)
+    except Exception as e:
+        fp['error'] = str(e)
 rss_end = rss_kb(pids())
 sampling[0] = False
 

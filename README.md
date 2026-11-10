@@ -20,7 +20,7 @@ relative paths, in one notebook if you mix them.
 
 ## Why
 
-- **Instant.** The note you opened answers in about 10 ms, whatever the
+- **Instant.** The note you opened answers in milliseconds, whatever the
   notebook size; whole-notebook answers follow once the index is up.
 - **Warm across editors.** Every editor on a notebook shares one cache; only
   changed notes are re-read.
@@ -35,21 +35,21 @@ relative paths, in one notebook if you mix them.
 
 ## Compared with zk and marksman
 
-Time from server start, synthetic notebooks, median of 5 runs
-([method, caveats and how to reproduce](docs/research/benchmark.md)):
+Time from server start, synthetic notebooks, median of 5 runs on a Linux
+x86_64 VM ([method, caveats and how to reproduce](docs/research/benchmark.md)):
 
 | 10,000 notes | mdroots (warm cache) | mdroots (cold) | zk (indexed) | marksman |
 |---|---|---|---|---|
-| first answer (go to definition) | 11 ms | 11 ms | 207 ms | 4.7 s |
-| full note completion | 411 ms | 2.3 s | 290 ms | 4.7 s |
-| broken-link diagnostic | 368 ms | 2.3 s | 218 ms | 5.2 s |
-| memory (phys_footprint) | 60 MB | 60 MB | 56 MB | 317 MB |
-| setup | none | none | `zk index`: 109 s | none |
+| first answer (go to definition) | 3 ms | 5 ms | 339 ms | 5.4 s |
+| full note completion | 546 ms | 846 ms | 480 ms | 5.4 s |
+| broken-link diagnostic | 490 ms | 791 ms | 348 ms | 6.2 s |
+| memory (peak RSS) | 58 MB | 58 MB | 74 MB | 336 MB |
+| setup | none | none | `zk index`: 77 s | none |
 
-zk answers fastest once `zk index` has run; mdroots needs no index step,
-answers the open note first, and at this size uses about as much memory as
-indexed zk. At 1,000 notes mdroots uses the least memory (14 MB vs 25 MB for
-zk and 105 MB for marksman). Numbers are from local main after 0.2.10
+zk answers notebook-wide questions fastest once `zk index` has run; mdroots
+needs no index step, answers the open note first, and uses less memory. At
+1,000 notes: 15 MB vs 35 MB for zk and 122 MB for marksman. Numbers are from
+0.4.1; an earlier macOS run measured `phys_footprint`
 ([memory](docs/research/benchmark.md#memory)).
 
 ## What it is not

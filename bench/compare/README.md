@@ -9,6 +9,13 @@ Requirements: Python 3 (standard library only), `zk` and `marksman` on
 `PATH`, and an mdroots release build. macOS adds `phys_footprint` figures
 (via `footprint`); elsewhere those cells are empty.
 
+Keep the work dir out of any repo or virtual mount (`/tmp` is fine). With
+`HOME` pointed into the work dir, mdroots' root discovery walks above it;
+under a repo it picks lazy mode (2,000 files), and the mdroots columns then
+measure a partial root: "broken-link error" shows `—` and the probe page
+keeps a `not in indexed set` hint. `HOME=WORK/home mdroots roots
+WORK/nb-10k/note-00000.md` should report `mode: marker`.
+
 ## Run
 
 From the repo root:
