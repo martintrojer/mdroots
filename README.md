@@ -83,6 +83,15 @@ mise holds back releases younger than 24 hours by default
 (`minimum_release_age`), so within a day of a release name the version:
 `mise use -g github:martintrojer/mdroots@<version>`.
 
+With Nix (use `github:martintrojer/mdroots/vVERSION` to pin a release):
+
+```sh
+nix profile install github:martintrojer/mdroots
+```
+
+The flake provides `mdroots`, `mdroots-debug`, an overlay (`overlays.default`),
+and a dev shell (`nix develop`).
+
 **Neovim 0.12+:** copy [`editors/nvim/lsp/mdroots.lua`](editors/nvim/lsp/mdroots.lua)
 and [`plugin/mdroots.lua`](editors/nvim/plugin/mdroots.lua) into
 `~/.config/nvim/` and open a markdown file. The plugin file calls
