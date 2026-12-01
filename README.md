@@ -79,6 +79,12 @@ mise use -g github:martintrojer/mdroots   # latest release
 mise up github:martintrojer/mdroots       # update later
 ```
 
+With Nix:
+
+```sh
+nix profile install github:martintrojer/mdroots
+```
+
 mise holds back releases younger than 24 hours by default
 (`minimum_release_age`), so within a day of a release name the version:
 `mise use -g github:martintrojer/mdroots@<version>`.
