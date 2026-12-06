@@ -21,7 +21,6 @@
           lib,
           rustPlatform,
           sqlite,
-          git,
         }:
         rustPlatform.buildRustPackage {
           pname = "mdroots";
@@ -48,12 +47,8 @@
 
           buildInputs = [ sqlite ];
 
-          nativeCheckInputs = [ git ];
-
-          preCheck = ''
-            export HOME="$(mktemp -d)"
-            export MDROOTS_CACHE_DIR="$(mktemp -d)"
-          '';
+          # Full test suite runs in CI via nix develop.
+          doCheck = false;
 
           postInstall = ''
             # zkdiff is an internal comparison tool in tools/zkdiff, not part of the CLI release.
