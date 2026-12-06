@@ -1,6 +1,6 @@
-# CI: the repo gate (scripts/check.sh) on stable for Linux and macOS, plus
-# check and test on the MSRV. The [Neovim](https://neovim.io) smoke test
-# stays manual.
+# CI: the repo gate (scripts/check.sh) on stable for Linux and macOS, the
+# Nix flake check on Linux, plus check and test on the MSRV via rust-overlay.
+# The [Neovim](https://neovim.io) smoke test stays manual.
 name: CI
 
 on:
@@ -8,6 +8,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -29,11 +30,18 @@ jobs:
       # for every later step.
       - run: echo "MDROOTS_CACHE_DIR=$RUNNER_TEMP/mdroots-cache" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
       - uses: Swatinem/rust-cache@v2
-      - run: bash scripts/check.sh
+        with:
+          key: stable-${{ hashFiles('flake.lock') }}
+      - run: nix develop -c bash scripts/check.sh
+      - name: Check flake formatting
+        if: runner.os == 'Linux'
+        run: nix fmt -- --check flake.nix
+      - name: Build and check the Nix package
+        if: runner.os == 'Linux'
+        run: nix flake check --print-build-logs --max-jobs 2 --cores 2
 
   msrv:
     name: msrv (ubuntu-latest, 1.89)
@@ -41,7 +49,9 @@ jobs:
     steps:
       - run: echo "MDROOTS_CACHE_DIR=$RUNNER_TEMP/mdroots-cache" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --all-targets
-      - run: cargo test --workspace
+        with:
+          key: msrv-${{ hashFiles('flake.lock') }}
+      - run: nix develop .#msrv -c bash -euc 'cargo check --workspace --all-targets && cargo test --workspace'

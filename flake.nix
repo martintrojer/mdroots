@@ -1,10 +1,20 @@
 {
   description = "mdroots: Markdown and org language server and CLI with zero-config root discovery.";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+    }:
     let
       mdroots-package =
         {
@@ -66,13 +76,14 @@
     in
     {
       checks = forAllSystems (system: {
-        inherit (self.packages.${system}) mdroots mdroots-debug;
+        inherit (self.packages.${system}) mdroots-debug;
       });
 
       devShells = forAllSystems (
         system:
         let
           pkgs = nixpkgsFor.${system};
+          msrvRust = (pkgs.extend rust-overlay.overlays.default).rust-bin.stable."1.89.0".minimal;
         in
         {
           default = pkgs.mkShell {
@@ -81,6 +92,12 @@
               pkgs.cargo
               pkgs.clippy
               pkgs.rustfmt
+              pkgs.git
+            ];
+          };
+          msrv = pkgs.mkShell {
+            packages = [
+              msrvRust
               pkgs.git
             ];
           };
