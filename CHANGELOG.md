@@ -4,6 +4,16 @@ All crates share one version. `mdroots` (the library) and `mdroots-cli` (the
 `mdroots` binary) are the public crates; the `mdroots-*` crates they depend
 on are internal and pinned to the exact version.
 
+## 0.4.2
+
+- **Multi-channel distribution**: release builds now publish Homebrew
+  (`martintrojer/tap/mdroots`), Debian/Ubuntu APT
+  (`martintrojer.github.io/apt`, plus `.deb` release assets), and Fedora /
+  EPEL 9–10 Copr (`martintrojer/mdroots`) packages alongside static musl
+  Linux tarballs (`x86_64` and `aarch64`), `SHA256SUMS`, and a Nix flake.
+  Full install instructions are in [docs/INSTALL.md](docs/INSTALL.md). No
+  library or CLI changes.
+
 ## 0.4.1
 
 - **Smaller, slightly faster binary**: releases build with fat LTO, one
