@@ -65,32 +65,17 @@ needs no index step, answers the open note first, and uses less memory. At
 
 ## Install
 
-```sh
-cargo install mdroots-cli     # the `mdroots` binary (server + CLI)
-cargo add mdroots             # the library
-```
-
-Prebuilt binaries for macOS (Apple silicon) and Linux (x86_64, aarch64)
-are on the [releases page](https://github.com/martintrojer/mdroots/releases).
-With [mise](https://mise.jdx.dev), which picks the right one for the machine:
+macOS (Apple silicon) and Linux (`x86_64`, `aarch64`):
 
 ```sh
-mise use -g github:martintrojer/mdroots   # latest release
-mise up github:martintrojer/mdroots       # update later
+brew install martintrojer/tap/mdroots                                   # Homebrew (macOS, Linux)
+mise use -g github:martintrojer/mdroots                                 # mise
+sudo dnf copr enable martintrojer/mdroots && sudo dnf install mdroots   # Fedora, EPEL 9/10
+nix profile install github:martintrojer/mdroots                         # Nix
+cargo install --locked mdroots-cli                                      # Cargo (from source)
 ```
 
-mise holds back releases younger than 24 hours by default
-(`minimum_release_age`), so within a day of a release name the version:
-`mise use -g github:martintrojer/mdroots@<version>`.
-
-With Nix (use `github:martintrojer/mdroots/vVERSION` to pin a release):
-
-```sh
-nix profile install github:martintrojer/mdroots
-```
-
-The flake provides `mdroots`, `mdroots-debug`, an overlay (`overlays.default`),
-and a dev shell (`nix develop`).
+For the Rust library: `cargo add mdroots`. Debian/Ubuntu APT repo, static musl builds (older glibc), and release tarballs: [docs/INSTALL.md](docs/INSTALL.md).
 
 **Neovim 0.12+:** copy [`editors/nvim/lsp/mdroots.lua`](editors/nvim/lsp/mdroots.lua)
 and [`plugin/mdroots.lua`](editors/nvim/plugin/mdroots.lua) into

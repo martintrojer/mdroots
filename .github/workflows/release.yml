@@ -1,6 +1,7 @@
-# Release: on a `v*` tag, build the mdroots binary for macOS arm64
-# (macos-15) and Linux x86_64 and arm64 (natively on Ubuntu 26.04 LTS)
-# and attach them to a GitHub release for the tag.
+# Release: on a `v*` tag, build release tarballs for macOS arm64 and Linux
+# x86_64/aarch64 (glibc on Ubuntu 22.04 and static musl), build Debian .deb
+# packages, attach them with SHA256SUMS to a GitHub release, and publish
+# stable tags to Homebrew, APT, Fedora Copr, and AUR (when secrets are set).
 name: Release
 
 on:
@@ -8,7 +9,11 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -19,11 +24,19 @@ jobs:
         include:
           - os: macos-15
             target: aarch64-apple-darwin
-          - os: ubuntu-26.04
+          # 22.04: glibc 2.35, so the binary runs on Ubuntu 22.04+, Debian 12+,
+          # Fedora, and EPEL 10+.
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-26.04-arm
+          - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
+          # Static musl builds for EPEL 9 (glibc 2.34), Alpine, and older Linux.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -32,35 +45,257 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }} -p mdroots-cli --bin mdroots
-      - name: Package
+      - name: Install musl tools
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+      - name: Build
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build --release --locked --target "$TARGET" -p mdroots-cli --bin mdroots
+          if [ "$TARGET" = "aarch64-apple-darwin" ]; then
+            codesign --force --sign - "target/$TARGET/release/mdroots"
+          fi
+      - name: Smoke test
         shell: bash
         run: |
-          name=mdroots-${GITHUB_REF_NAME}-${{ matrix.target }}
+          "target/${{ matrix.target }}/release/mdroots" --version
+      - name: Package
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="mdroots-${TAG}-${TARGET}"
           mkdir "$name"
-          cp target/${{ matrix.target }}/release/mdroots README.md LICENSE* "$name"/
-          tar czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-      - name: Smoke test
-        run: target/${{ matrix.target }}/release/mdroots --version
+          cp "target/${TARGET}/release/mdroots" README.md CHANGELOG.md LICENSE "$name/"
+          tar czf "${name}.tar.gz" "$name"
+          shasum -a 256 "${name}.tar.gz" >"${name}.tar.gz.sha256"
+          {
+            echo "### ${TARGET}"
+            echo '```'
+            cat "${name}.tar.gz.sha256"
+            ls -l "${name}.tar.gz"
+            case "$TARGET" in
+            *-linux-gnu) echo "needs glibc $(objdump -T "target/${TARGET}/release/mdroots" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)" ;;
+            *-linux-musl) file "target/${TARGET}/release/mdroots" ;;
+            esac
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
-          path: mdroots-*.tar.gz*
+          name: mdroots-${{ matrix.target }}
+          path: |
+            mdroots-*.tar.gz
+            mdroots-*.tar.gz.sha256
           if-no-files-found: error
 
   release:
     needs: build
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          path: dist
           merge-multiple: true
-      - name: Create or update the release
+      - name: Build .deb packages and publish GitHub release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" mdroots-*.tar.gz* --clobber
+          version=${TAG#v}
+          bash packaging/deb/build-deb.sh "$TAG" "dist/mdroots-${TAG}-x86_64-unknown-linux-gnu.tar.gz" dist
+          bash packaging/deb/build-deb.sh "$TAG" "dist/mdroots-${TAG}-aarch64-unknown-linux-gnu.tar.gz" dist
+          cd dist
+          cat ./*.sha256 >SHA256SUMS
+          sha256sum -c SHA256SUMS
+          awk -v h="## $version" '$0 == h || index($0, h " ") == 1 { on = 1; next } on && /^## / { exit } on' \
+            ../CHANGELOG.md >notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ./*.tar.gz ./*.deb SHA256SUMS --clobber
+          elif grep -q '[^[:space:]]' notes.md; then
+            gh release create "$TAG" --verify-tag \
+              --title "mdroots $version" --notes-file notes.md \
+              ./*.tar.gz ./*.deb SHA256SUMS
+          else
+            gh release create "$TAG" --verify-tag \
+              --title "mdroots $version" --generate-notes \
+              ./*.tar.gz ./*.deb SHA256SUMS
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mdroots-release-dist
+          path: |
+            dist/SHA256SUMS
+            dist/*.deb
+          if-no-files-found: error
+
+  publish-homebrew:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-alpha') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mdroots-release-dist
+          path: dist
+      - name: Update martintrojer/homebrew-tap
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping Homebrew tap update."
+            exit 0
+          fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/martintrojer/homebrew-tap.git" tap
+          bash packaging/homebrew/render.sh "$TAG" dist/SHA256SUMS tap/Formula/mdroots.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/mdroots.rb
+          if git diff --cached --quiet; then
+            echo "Formula/mdroots.rb unchanged."
+            exit 0
+          fi
+          git commit -m "mdroots ${TAG#v}"
+          git push origin HEAD
+
+  publish-aur:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-alpha') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mdroots-release-dist
+          path: dist
+      - name: Update AUR mdroots-bin
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
+            echo "AUR_SSH_PRIVATE_KEY not set; skipping AUR update."
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" >~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org >>~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
+          git clone ssh://aur@aur.archlinux.org/mdroots-bin.git aur
+          bash packaging/aur/render-bin.sh "$TAG" dist/SHA256SUMS aur
+          cd aur
+          git config user.name "Martin Trojer"
+          git config user.email "martin.trojer@gmail.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR mdroots-bin unchanged."
+            exit 0
+          fi
+          git commit -m "mdroots-bin ${TAG#v}"
+          git push origin HEAD
+
+  publish-apt:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-alpha') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mdroots-release-dist
+          path: dist
+      - name: Update GitHub Pages APT repository
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          APT_REPO_TOKEN: ${{ secrets.APT_REPO_TOKEN }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_KEY_ID: ${{ secrets.APT_GPG_KEY_ID }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          if [ -z "$APT_REPO_TOKEN" ] || [ -z "$APT_GPG_PRIVATE_KEY" ] || [ -z "$APT_GPG_KEY_ID" ]; then
+            echo "APT repo secrets not set; skipping APT repository update."
+            exit 0
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev apt-utils gnupg
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          git clone "https://x-access-token:${APT_REPO_TOKEN}@github.com/martintrojer/apt.git" apt-repo
+          (
+            cd apt-repo
+            if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+              git checkout gh-pages
+            else
+              git checkout --orphan gh-pages
+              git rm -rf . >/dev/null 2>&1 || true
+            fi
+          )
+          bash packaging/deb/update-apt-repo.sh \
+            apt-repo "$APT_GPG_KEY_ID" "https://martintrojer.github.io/apt" \
+            dist/*.deb
+          cd apt-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "APT repository unchanged."
+            exit 0
+          fi
+          git commit -m "Release mdroots ${TAG#v}"
+          git pull --rebase origin gh-pages || true
+          git push origin gh-pages
+
+  publish-copr:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-alpha') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Submit SRPM to Fedora Copr
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+        run: |
+          if [ -z "$COPR_CONFIG" ]; then
+            echo "COPR_CONFIG not set; skipping Fedora Copr build."
+            exit 0
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm python3-venv
+          mkdir -p ~/.config rpmbuild/SOURCES rpmbuild/SPECS rpmbuild/SRPMS
+          printf '%s\n' "$COPR_CONFIG" >~/.config/copr
+          chmod 600 ~/.config/copr
+          cp dist/mdroots-"$TAG"-*-unknown-linux-*.tar.gz rpmbuild/SOURCES/
+          bash packaging/copr/render.sh "$TAG" rpmbuild/SPECS/mdroots.spec
+          rpmbuild --define "_topdir $PWD/rpmbuild" -bs rpmbuild/SPECS/mdroots.spec
+          srpm=$(ls rpmbuild/SRPMS/mdroots-*.src.rpm | head -1)
+          python3 -m venv .copr-venv
+          .copr-venv/bin/pip install -q copr-cli
+          .copr-venv/bin/copr-cli build --nowait martintrojer/mdroots "$srpm"
