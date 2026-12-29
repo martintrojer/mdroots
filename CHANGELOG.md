@@ -8,9 +8,10 @@ on are internal and pinned to the exact version.
 
 - **Multi-channel distribution**: release builds now publish Homebrew
   (`martintrojer/tap/mdroots`), Debian/Ubuntu APT
-  (`martintrojer.github.io/apt`, plus `.deb` release assets), and Fedora /
-  EPEL 9–10 Copr (`martintrojer/mdroots`) packages alongside static musl
-  Linux tarballs (`x86_64` and `aarch64`), `SHA256SUMS`, and a Nix flake.
+  (`martintrojer.github.io/apt`, plus `.deb` release assets), Fedora /
+  EPEL 9–10 Copr (`martintrojer/mdroots`), and Arch Linux Pacman
+  (`martintrojer.github.io/arch`) packages alongside static musl Linux
+  tarballs (`x86_64` and `aarch64`), `SHA256SUMS`, and a Nix flake.
   Full install instructions are in [docs/INSTALL.md](docs/INSTALL.md). No
   library or CLI changes.
 

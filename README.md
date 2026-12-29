@@ -75,7 +75,7 @@ nix profile install github:martintrojer/mdroots                         # Nix
 cargo install --locked mdroots-cli                                      # Cargo (from source)
 ```
 
-For the Rust library: `cargo add mdroots`. Debian/Ubuntu APT repo, static musl builds (older glibc), and release tarballs: [docs/INSTALL.md](docs/INSTALL.md).
+For the Rust library: `cargo add mdroots`. Debian/Ubuntu APT repo, Arch Linux Pacman repo, static musl builds (older glibc), and release tarballs: [docs/INSTALL.md](docs/INSTALL.md).
 
 **Neovim 0.12+:** copy [`editors/nvim/lsp/mdroots.lua`](editors/nvim/lsp/mdroots.lua)
 and [`plugin/mdroots.lua`](editors/nvim/plugin/mdroots.lua) into

@@ -8,7 +8,7 @@ repeating it.
 | File | Owns |
 |---|---|
 | [../README.md](../README.md) | pitch, quick install, quick start |
-| [INSTALL.md](INSTALL.md) | full multi-channel installation (Homebrew, APT, Copr, mise, Nix, Cargo, tarballs) |
+| [INSTALL.md](INSTALL.md) | full multi-channel installation (Homebrew, APT, Copr, Arch Pacman, mise, Nix, Cargo, tarballs) |
 | [../CHANGELOG.md](../CHANGELOG.md) | release history: user-visible changes per version |
 | [README.md](README.md) | this map and the doc rules |
 | [features.md](features.md) | the full feature list: one line per feature, linking to the spec that owns its behaviour |

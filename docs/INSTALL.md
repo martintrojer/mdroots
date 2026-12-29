@@ -33,6 +33,21 @@ sudo dnf install mdroots
 
 EPEL 9 uses the static musl build automatically (glibc 2.34); Fedora and EPEL 10 use the glibc build.
 
+## Arch Linux (Pacman)
+
+Signed binary packages (`x86_64` and `aarch64`), compatible with `pacman`, `paru`, and `yay`:
+
+```sh
+curl -fsSL https://martintrojer.github.io/arch/martintrojer.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key 93E2ECB818B105C553936FE2D588210C663CD427
+cat <<'EOF' | sudo tee -a /etc/pacman.conf >/dev/null
+
+[martintrojer]
+Server = https://martintrojer.github.io/arch/$arch
+EOF
+sudo pacman -Syu mdroots
+```
+
 ## mise
 
 ```sh
