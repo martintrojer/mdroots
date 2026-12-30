@@ -1210,7 +1210,7 @@ impl Workspace {
         if store.document(&rel).is_none() {
             return Ok(Vec::new());
         }
-        let policy = store.policy(self.inner.freshness == Freshness::Lazy);
+        let policy = store.reporting_policy(self.inner.freshness == Freshness::Lazy);
         Ok(policy.diagnostics(&store, &rel))
     }
 

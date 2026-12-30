@@ -424,3 +424,68 @@ fn key_collision_is_reported_with_broken_links_off_and_sorts_first() {
         [DiagCode::FrontmatterKeyCollision, DiagCode::BrokenLink]
     );
 }
+
+#[test]
+fn reporting_policy_matches_policy_across_all_dead_link_configs() {
+    let cases: [(&str, Option<&str>, Option<Severity>); 6] = [
+        ("unconfigured", None, None),
+        ("none", Some("none"), None),
+        ("hint", Some("hint"), Some(Severity::Hint)),
+        ("info", Some("info"), Some(Severity::Info)),
+        ("warning", Some("warning"), Some(Severity::Warning)),
+        ("error", Some("error"), Some(Severity::Error)),
+    ];
+
+    for (label, cfg, expected_pinned_broken) in cases {
+        let mut fs = MemFs::new().with_file("ok.md", "# Ok\n").with_file(
+            "index.md",
+            "# Index\n\n[good](ok.md)\n[bad](gone.md)\n[[missing_stem]]\n[anchor](ok.md#nope)\n",
+        );
+        if let Some(val) = cfg {
+            fs = fs.with_file(
+                ".zk/config.toml",
+                &format!("[lsp.diagnostics]\ndead-link = \"{val}\"\n"),
+            );
+        }
+        let s = mem(fs);
+
+        for lazy in [false, true] {
+            let reporting = s.reporting_policy(lazy);
+            let full = s.policy(lazy);
+            let fresh = DiagnosticPolicy::for_store(&s, lazy);
+
+            assert_eq!(full, fresh, "{label} lazy={lazy}");
+            assert_eq!(reporting.broken, full.broken, "{label} lazy={lazy}");
+            assert_eq!(reporting.lazy, full.lazy, "{label} lazy={lazy}");
+
+            if cfg.is_none() {
+                assert_eq!(reporting, full, "{label} lazy={lazy}");
+                assert!(
+                    DiagnosticPolicy::pinned_for_conventions(s.conventions(), lazy).is_none(),
+                    "{label} lazy={lazy}"
+                );
+            } else {
+                assert_eq!(
+                    reporting.broken, expected_pinned_broken,
+                    "{label} lazy={lazy}"
+                );
+                assert_eq!(reporting.resolved_share, None, "{label} lazy={lazy}");
+                assert_eq!(
+                    DiagnosticPolicy::pinned_for_conventions(s.conventions(), lazy),
+                    Some(reporting.clone()),
+                    "{label} lazy={lazy}"
+                );
+                // `policy()` and `for_store()` must still populate `resolved_share`.
+                assert!(full.resolved_share.is_some(), "{label} lazy={lazy}");
+            }
+
+            for rel in s.files() {
+                assert_eq!(
+                    reporting.diagnostics(&s, rel),
+                    full.diagnostics(&s, rel),
+                    "{label} lazy={lazy} rel={rel}"
+                );
+            }
+        }
+    }
+}

@@ -5,6 +5,7 @@
 //! `~user/`; full text before the `:LINE[:COL]`-stripped form; only regular
 //! files are hits) are donated from ramble 75b8285 `src/app/codepath.rs`.
 
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use mdroots_syntax::{Confidence, Link, LinkKind, strip_position};
@@ -84,11 +85,12 @@ impl<'a> ResolveCtx<'a> {
         }
     }
 
-    fn fold(&self, s: &str) -> String {
-        if self.env.case_sensitive() {
-            s.to_owned()
+    fn fold<'b>(&self, s: &'b str) -> Cow<'b, str> {
+        if self.env.case_sensitive() || (s.is_ascii() && !s.bytes().any(|b| b.is_ascii_uppercase()))
+        {
+            Cow::Borrowed(s)
         } else {
-            s.to_lowercase()
+            Cow::Owned(s.to_lowercase())
         }
     }
 
@@ -188,7 +190,10 @@ pub fn resolve(from_root_rel: &str, link: &Link, ctx: &ResolveCtx) -> Resolution
             || link.target().path().starts_with("../")
             || link.target().path().starts_with("~/"));
     if (explicit || dotted)
-        && let Some(p) = tries.iter().flatten().find_map(|q| on_disk(q, dir, ctx))
+        && let Some(p) = tries
+            .iter()
+            .flatten()
+            .find_map(|q| on_disk(q, dir, link.kind, ctx))
     {
         return Resolution {
             targets: vec![p],
@@ -340,8 +345,8 @@ impl Hit {
 /// Steps 1-8; the first step with a hit stops. Partial runs in `resolve`.
 fn ladder(q: &Query, dir: &str, kind: LinkKind, ctx: &ResolveCtx) -> Option<Hit> {
     use ResolveStep as S;
-    if !q.rooted
-        && !q.mapped
+    let try_file_rel = !q.rooted && !q.mapped;
+    if try_file_rel
         && let Some(j) = join(dir, &q.key)
         && let Some(h) = path_step(q, &j, kind, ctx, S::FileRelative)
     {
@@ -359,7 +364,8 @@ fn ladder(q: &Query, dir: &str, kind: LinkKind, ctx: &ResolveCtx) -> Option<Hit>
             return Some(Hit::new(t, S::SiteRooted));
         }
     }
-    if let Some(j) = join("", &q.key)
+    if !(try_file_rel && dir.is_empty())
+        && let Some(j) = join("", &q.key)
         && let Some(h) = path_step(q, &j, kind, ctx, S::RootRelative)
     {
         return Some(h);
@@ -369,49 +375,47 @@ fn ladder(q: &Query, dir: &str, kind: LinkKind, ctx: &ResolveCtx) -> Option<Hit>
     if q.mapped || !q.is_md() || kind == LinkKind::BarePath {
         return None;
     }
-    let steps: [(S, Vec<(KeyKind, String)>); 5] = [
-        (
-            S::Stem,
-            match q.key.contains('/') {
-                true => vec![],
-                false => vec![(KeyKind::Stem, q.key.clone())],
-            },
-        ),
-        (S::Id, vec![(KeyKind::Id, q.key.clone())]),
-        (S::Title, vec![(KeyKind::TitleSlug, title_slug(&q.key))]),
-        (S::Alias, vec![(KeyKind::Alias, q.key.clone())]),
-        (S::DialectTransform, logseq(&q.key)),
-    ];
-    for (step, lookups) in steps {
-        // Collect every variant's hits so ties within a step are Ambiguous.
-        // TitleSlug keys are not case-folded; slugs are lowercase anyway.
-        let mut t: Vec<String> = lookups
-            .iter()
-            .flat_map(|(kind, key)| ctx.lookup(*kind, key))
-            .collect();
-        t.sort();
-        t.dedup();
+    if !q.key.contains('/') {
+        let t = ctx.lookup(KeyKind::Stem, &q.key);
         if !t.is_empty() {
-            return Some(Hit::new(t, step));
+            return Some(Hit::new(t, S::Stem));
+        }
+    }
+    let t = ctx.lookup(KeyKind::Id, &q.key);
+    if !t.is_empty() {
+        return Some(Hit::new(t, S::Id));
+    }
+    let slug = title_slug(&q.key);
+    let t = ctx.lookup(KeyKind::TitleSlug, &slug);
+    if !t.is_empty() {
+        return Some(Hit::new(t, S::Title));
+    }
+    let t = ctx.lookup(KeyKind::Alias, &q.key);
+    if !t.is_empty() {
+        return Some(Hit::new(t, S::Alias));
+    }
+    // Logseq namespaces: `a/b` is stored as `pages/a___b.md` or `pages/a%2Fb.md`.
+    // Stored path keys are percent-decoded (`doc_keys`), so the `%2F` file's
+    // key is `pages/a/b`.
+    if q.key.contains('/') && !q.key.contains("..") {
+        let mut t = Vec::new();
+        for sep in ["___", "%2F"] {
+            let enc = format!("pages/{}", q.key.replace('/', sep));
+            let key = percent_decode(&enc);
+            t.extend(ctx.lookup(KeyKind::Path, &key));
+        }
+        if !t.is_empty() {
+            return Some(Hit::new(t, S::DialectTransform));
         }
     }
     None
 }
 
-/// Logseq namespaces: `a/b` is stored as `pages/a___b.md` or `pages/a%2Fb.md`.
-/// Stored path keys are percent-decoded (`doc_keys`), so the `%2F` file's
-/// key is `pages/a/b`.
-fn logseq(key: &str) -> Vec<(KeyKind, String)> {
-    if !key.contains('/') || key.contains("..") {
-        return vec![];
-    }
-    ["___", "%2F"]
-        .iter()
-        .map(|sep| {
-            let enc = format!("pages/{}", key.replace('/', sep));
-            (KeyKind::Path, percent_decode(&enc))
-        })
-        .collect()
+fn is_md_link(kind: LinkKind) -> bool {
+    matches!(
+        kind,
+        LinkKind::Markdown | LinkKind::Reference | LinkKind::Image | LinkKind::Html
+    )
 }
 
 /// FileRelative or RootRelative at the joined path `j`.
@@ -424,11 +428,7 @@ fn path_step(
 ) -> Option<Hit> {
     // An extensionless markdown link: a bare file or dir on disk wins over
     // the `.md` variant (ramble c2a138b7, zk default).
-    let md_link = matches!(
-        kind,
-        LinkKind::Markdown | LinkKind::Reference | LinkKind::Image | LinkKind::Html
-    );
-    if q.had_ext.is_none() && md_link && ctx.env.exists(j) {
+    if q.had_ext.is_none() && is_md_link(kind) && ctx.env.exists(j) {
         return Some(Hit::unindexed(j.to_owned(), step));
     }
     let t = ctx.lookup(KeyKind::Path, j);
@@ -444,29 +444,49 @@ fn path_step(
 /// An explicit link that missed every step but exists on disk: the
 /// FileRelative (or, site-rooted, docs-dir) then RootRelative candidate,
 /// as written, then with `.md`; the order of the indexed steps.
-fn on_disk(q: &Query, dir: &str, ctx: &ResolveCtx) -> Option<String> {
+fn on_disk(q: &Query, dir: &str, kind: LinkKind, ctx: &ResolveCtx) -> Option<String> {
+    let bare_checked_in_path_step = q.had_ext.is_none() && is_md_link(kind);
     let first = if q.rooted {
-        ctx.docs_dir.and_then(|d| join(d, &q.key))
+        ctx.docs_dir
+            .and_then(|d| join(d, &q.key))
+            .map(|c| (c, false))
     } else if !q.mapped {
-        join(dir, &q.key)
+        join(dir, &q.key).map(|c| (c, bare_checked_in_path_step))
     } else {
         None
     };
-    [first, join("", &q.key)]
-        .into_iter()
-        .flatten()
-        .flat_map(|c| [q.disk(&c), format!("{c}.md")])
-        .find(|p| ctx.env.exists(p))
+    let second = join("", &q.key)
+        .filter(|s| first.as_ref().map(|(c, _)| c.as_str()) != Some(s.as_str()))
+        .map(|c| (c, bare_checked_in_path_step));
+    let mut seen: [Option<String>; 4] = [None, None, None, None];
+    let mut n = 0;
+    for (c, skip_bare) in first.into_iter().chain(second) {
+        let as_written = (!skip_bare).then(|| q.disk(&c));
+        let with_md = (q.md_ext.as_deref() != Some("md")).then(|| format!("{c}.md"));
+        for p in as_written.into_iter().chain(with_md) {
+            if !seen[..n].iter().any(|s| s.as_deref() == Some(p.as_str())) {
+                if ctx.env.exists(&p) {
+                    return Some(p);
+                }
+                seen[n] = Some(p);
+                n += 1;
+            }
+        }
+    }
+    None
 }
 
 fn finish(from: &str, h: Hit) -> Resolution {
     let mut targets = h.targets;
-    targets.sort_by(|a, b| {
-        distance(from, a)
-            .cmp(&distance(from, b))
-            .then_with(|| a.cmp(b))
-    });
-    targets.dedup();
+    if targets.len() > 1 {
+        let mut ranked: Vec<(usize, String)> = targets
+            .into_iter()
+            .map(|t| (distance(from, &t), t))
+            .collect();
+        ranked.sort_unstable();
+        ranked.dedup_by(|a, b| a.1 == b.1);
+        targets = ranked.into_iter().map(|(_, t)| t).collect();
+    }
     let status = if h.unindexed {
         LinkStatus::Unindexed
     } else if targets.len() > 1 {
@@ -484,10 +504,17 @@ fn finish(from: &str, h: Hit) -> Resolution {
 
 /// Directory components of `from` and `to` after their common prefix.
 fn distance(from: &str, to: &str) -> usize {
-    let a: Vec<&str> = segs(parent(from)).collect();
-    let b: Vec<&str> = segs(parent(to)).collect();
-    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    a.len() + b.len() - 2 * common
+    let mut a = segs(parent(from));
+    let mut b = segs(parent(to));
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) if x == y => {}
+            (Some(_), Some(_)) => return 2 + a.count() + b.count(),
+            (Some(_), None) => return 1 + a.count(),
+            (None, Some(_)) => return 1 + b.count(),
+            (None, None) => return 0,
+        }
+    }
 }
 
 fn segs(s: &str) -> impl Iterator<Item = &str> {

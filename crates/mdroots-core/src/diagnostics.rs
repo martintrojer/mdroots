@@ -73,6 +73,25 @@ impl DiagnosticPolicy {
         policy_from_counts(total, resolved, store.conventions(), lazy)
     }
 
+    /// Fast path for roots whose broken-link severity is pinned by config
+    /// ([zk](https://github.com/zk-org/zk) `dead-link`, including `"none"`).
+    /// Returns the exact policy needed by [`diagnostics`](Self::diagnostics)
+    /// and [`diagnostic_for_link`](Self::diagnostic_for_link) without scanning
+    /// the store, leaving `resolved_share` as `None`. Returns `None` when
+    /// broken-link severity depends on link resolution counts.
+    pub fn pinned_for_conventions(conv: &RootConventions, lazy: bool) -> Option<DiagnosticPolicy> {
+        let broken = if conv.dead_link_off {
+            None
+        } else {
+            Some(conv.dead_link_severity?)
+        };
+        Some(DiagnosticPolicy {
+            broken,
+            resolved_share: None,
+            lazy,
+        })
+    }
+
     /// Diagnostics for one indexed note, sorted by start offset (then by
     /// code). Empty for a note that is not indexed.
     pub fn diagnostics(&self, store: &MemStore, root_rel: &str) -> Vec<Diagnostic> {
