@@ -1080,3 +1080,204 @@ fn unfenced_frontmatter_can_be_turned_off() {
     let src = "#+TITLE: T\n\n* H\n";
     assert_eq!(parse_with(src, &org), parse(src, Dialect::Org));
 }
+
+#[test]
+fn toml_multi_table_200x10_locates_links() {
+    let mut src = String::from("+++\n");
+    for t in 0..200 {
+        src.push_str(&format!("[t{t}]\n"));
+        for k in 0..10 {
+            if k == 0 {
+                src.push_str(&format!("k{k} = \"[[note-{t}]]\"\n"));
+            } else {
+                src.push_str(&format!("k{k} = \"v-{t}-{k}\"\n"));
+            }
+        }
+    }
+    src.push_str("+++\n\n# Body\n");
+    let doc = md(&src);
+    let f = fm(&doc);
+    assert_eq!(f.format, FrontmatterFormat::Toml);
+    assert_eq!(f.error, None);
+    assert_eq!(f.entries().len(), 2000);
+    assert_eq!(f.get("t0.k0"), Some(&str_("[[note-0]]")));
+    assert_eq!(f.get("t199.k9"), Some(&str_("v-199-9")));
+    let links = fm_links(&doc);
+    assert_eq!(links.len(), 200);
+    for (t, link) in links.iter().enumerate() {
+        let expected = format!("[[note-{t}]]");
+        assert_eq!(&src[link.range.clone()], expected);
+    }
+}
+
+#[test]
+fn toml_dotted_keys_out_of_order_and_large() {
+    // Interleaved dotted keys (not in source order after parser grouping).
+    let src = "+++\na.x = \"[[first]]\"\nb.y = \"[[second]]\"\na.z = \"[[third]]\"\n+++\n";
+    let doc = md(src);
+    let f = fm(&doc);
+    assert_eq!(f.error, None);
+    assert_eq!(f.get("a.x"), Some(&str_("[[first]]")));
+    assert_eq!(f.get("b.y"), Some(&str_("[[second]]")));
+    assert_eq!(f.get("a.z"), Some(&str_("[[third]]")));
+    // a.x and b.y are located on their own lines; a.z follows a.x's span
+    // semantics (cannot be located inside a.x's single-line span).
+    let targets: Vec<_> = fm_links(&doc)
+        .into_iter()
+        .map(|l| (&src[l.range.clone()], l.target().raw().to_owned()))
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            ("[[first]]", "first".to_owned()),
+            ("[[second]]", "second".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn toml_duplicate_headers_first_wins_including_fake_in_multiline_string() {
+    // A fake `[t]` inside a triple-quoted string precedes the real `[t]`.
+    // First header match wins (preserving exact section-scanner semantics):
+    // `t.b` under the real `[t]` is not in the fake section, so it is not
+    // located and emits no frontmatter link.
+    let src = "+++\ns = \"\"\"\n[t]\na = \"x\"\n\"\"\"\n[t]\nb = \"[[real]]\"\n+++\n";
+    let doc = md(src);
+    let f = fm(&doc);
+    assert_eq!(f.error, None);
+    assert_eq!(f.get("t.b"), Some(&str_("[[real]]")));
+    assert!(fm_links(&doc).is_empty());
+}
+
+#[test]
+fn toml_array_of_tables_ends_section() {
+    let src = "+++\n[a]\nx = \"[[inside]]\"\n[[items]]\ny = \"[[after]]\"\n+++\n";
+    let doc = md(src);
+    let f = fm(&doc);
+    assert_eq!(f.error, None);
+    assert_eq!(f.get("a.x"), Some(&str_("[[inside]]")));
+    let links = fm_links(&doc);
+    assert_eq!(links.len(), 1);
+    assert_eq!(&src[links[0].range.clone()], "[[inside]]");
+}
+
+#[test]
+fn toml_quoted_table_name_and_bracket_cut() {
+    let src = "+++\n[a.\"b.c\"]\nlink = \"[[target]]\"\n+++\n";
+    let doc = md(src);
+    let f = fm(&doc);
+    assert_eq!(f.error, None);
+    assert_eq!(f.get("a.b.c.link"), Some(&str_("[[target]]")));
+    let links = fm_links(&doc);
+    assert_eq!(links.len(), 1);
+    assert_eq!(&src[links[0].range.clone()], "[[target]]");
+}
+
+#[test]
+fn yaml_nested_flow_maps_preserve_find_key_match() {
+    let src = "---\na: {b: \"[[inner]]\"}\nb: \"[[outer]]\"\n---\n";
+    let doc = md(src);
+    let f = fm(&doc);
+    assert_eq!(f.error, None);
+    assert_eq!(f.get("a.b"), Some(&str_("[[inner]]")));
+    assert_eq!(f.get("b"), Some(&str_("[[outer]]")));
+    let links = fm_links(&doc);
+    assert_eq!(links.len(), 2);
+    assert_eq!(&src[links[0].range.clone()], "[[inner]]");
+    assert_eq!(&src[links[1].range.clone()], "[[outer]]");
+
+    // Inline flow map `{a: {b: 1}, b: "[[two]]"}` inside a parent map:
+    // `m.b` preserves the exact `find_key` match (first `b` in `m`'s span,
+    // whose `entry_end` extends to the end of the line containing `[[two]]`).
+    let src2 = "---\nm: {a: {b: 1}, b: \"[[two]]\"}\n---\n";
+    let doc2 = md(src2);
+    let f2 = fm(&doc2);
+    assert_eq!(f2.error, None);
+    assert_eq!(f2.get("m.a.b"), Some(&str_("1")));
+    assert_eq!(f2.get("m.b"), Some(&str_("[[two]]")));
+    let links2 = fm_links(&doc2);
+    assert_eq!(links2.len(), 1);
+    assert_eq!(&src2[links2[0].range.clone()], "[[two]]");
+}
+
+#[test]
+fn yaml_multiline_and_singleline_flow_map_1000_keys() {
+    // Multi-line flow map with 1,000 keys (triggers LazyIndex).
+    let mut src = String::from("---\nm: {\n");
+    for k in 0..1000 {
+        let comma = if k + 1 < 1000 { "," } else { "" };
+        if k % 250 == 0 {
+            src.push_str(&format!("  k{k}: \"[[p{k}]]\"{comma}\n"));
+        } else {
+            src.push_str(&format!("  k{k}: v{k}{comma}\n"));
+        }
+    }
+    src.push_str("}\n---\n\n# Body\n");
+    let doc = md(&src);
+    let f = fm(&doc);
+    assert_eq!(f.error, None);
+    assert_eq!(f.entries().len(), 1000);
+    assert_eq!(f.get("m.k0"), Some(&str_("[[p0]]")));
+    assert_eq!(f.get("m.k999"), Some(&str_("v999")));
+    let links = fm_links(&doc);
+    assert_eq!(links.len(), 4);
+    for (i, link) in links.iter().enumerate() {
+        let k = i * 250;
+        assert_eq!(&src[link.range.clone()], format!("[[p{k}]]"));
+    }
+
+    // Single-line flow map with 100 keys (exercises cached entry_end on one long line).
+    let mut one_line = String::from("---\nm: {");
+    for k in 0..100 {
+        if k > 0 {
+            one_line.push_str(", ");
+        }
+        if k == 99 {
+            one_line.push_str(&format!("k{k}: \"[[last]]\""));
+        } else {
+            one_line.push_str(&format!("k{k}: v{k}"));
+        }
+    }
+    one_line.push_str("}\n---\n");
+    let doc2 = md(&one_line);
+    let f2 = fm(&doc2);
+    assert_eq!(f2.error, None);
+    assert_eq!(f2.entries().len(), 100);
+    let links2 = fm_links(&doc2);
+    assert_eq!(links2.len(), 1);
+    assert_eq!(&one_line[links2[0].range.clone()], "[[last]]");
+}
+
+#[test]
+fn unfenced_detection_prose_crlf_bom_and_unclosed_json() {
+    // Non-frontmatter prose returns None without scanning past line 0.
+    assert_eq!(md("# Title\n\nSome prose.\n").frontmatter(), None);
+
+    // CRLF MultiMarkdown with BOM.
+    let mmd_crlf = "\u{feff}Title: Hello\r\nAuthor: Ann\r\n\r\nBody\r\n";
+    let doc = md(mmd_crlf);
+    let f = fm(&doc);
+    assert_eq!(f.format, FrontmatterFormat::MultiMarkdown);
+    assert_eq!(&mmd_crlf[f.range.clone()], "Title: Hello\r\nAuthor: Ann");
+    assert_eq!(f.title(), Some("Hello"));
+
+    // CRLF Logseq with BOM.
+    let logseq_crlf = "\u{feff}title:: Hi\r\nalias:: [[a]]\r\n\r\nBody\r\n";
+    let doc = md(logseq_crlf);
+    let f = fm(&doc);
+    assert_eq!(f.format, FrontmatterFormat::Logseq);
+    assert_eq!(&logseq_crlf[f.range.clone()], "title:: Hi\r\nalias:: [[a]]");
+
+    // CRLF JSON with BOM.
+    let json_crlf = "\u{feff}{\r\n  \"title\": \"J\"\r\n}\r\n\r\nBody\r\n";
+    let doc = md(json_crlf);
+    let f = fm(&doc);
+    assert_eq!(f.format, FrontmatterFormat::Json);
+    assert_eq!(f.title(), Some("J"));
+
+    // Unclosed JSON scans to EOF and returns None.
+    assert_eq!(
+        md("{\n  \"title\": \"No close\"\n\nBody\n").frontmatter(),
+        None
+    );
+}
