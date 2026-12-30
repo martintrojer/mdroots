@@ -34,6 +34,10 @@ const FTS_CHUNK_ROWS: usize = 200;
 /// Time budget per [`IndexDb::ensure_fts`] transaction.
 const FTS_CHUNK_TIME: Duration = Duration::from_millis(50);
 
+/// Chunk size for `WHERE path IN (?, ...)` lookups (safely under SQLite's
+/// variable limit).
+const PATH_LOOKUP_CHUNK: usize = 500;
+
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS files(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -267,20 +271,58 @@ impl IndexDb {
                 "SELECT path, ino, ctime_ns, mtime_ns, size, content FROM files ORDER BY path",
             )
             .map_err(sql_err)?;
-        let rows = st
-            .query_map([], |r| {
-                // Stored as SQLite's signed 64-bit integers; bit-cast back.
-                Ok(FileRow {
-                    path: r.get(0)?,
-                    ino: r.get::<_, i64>(1)? as u64,
-                    ctime_ns: r.get(2)?,
-                    mtime_ns: r.get(3)?,
-                    size: r.get::<_, i64>(4)? as u64,
-                    content: Arc::from(r.get::<_, Vec<u8>>(5)?),
-                })
-            })
-            .map_err(sql_err)?;
+        let rows = st.query_map([], row_from_sql).map_err(sql_err)?;
         rows.collect::<Result<_, _>>().map_err(sql_err)
+    }
+
+    /// The `files` rows whose `path` is in `paths`, sorted by path (matching
+    /// [`rows`](Self::rows)). Missing paths are omitted; duplicates in
+    /// `paths` return at most one row.
+    pub fn rows_for_paths(&self, paths: &[String]) -> Result<Vec<FileRow>, Error> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique: Vec<&str> = paths.iter().map(String::as_str).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.len() == 1 {
+            let mut st = self
+                .conn
+                .prepare_cached(
+                    "SELECT path, ino, ctime_ns, mtime_ns, size, content FROM files WHERE path = ?1",
+                )
+                .map_err(sql_err)?;
+            let row = st
+                .query_row([unique[0]], row_from_sql)
+                .optional()
+                .map_err(sql_err)?;
+            return Ok(row.into_iter().collect());
+        }
+        let mut out = Vec::with_capacity(unique.len());
+        for chunk in unique.chunks(PATH_LOOKUP_CHUNK) {
+            let mut sql = String::from(
+                "SELECT path, ino, ctime_ns, mtime_ns, size, content FROM files WHERE path IN (",
+            );
+            for i in 0..chunk.len() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            let mut st = self.conn.prepare(&sql).map_err(sql_err)?;
+            let rows = st
+                .query_map(
+                    rusqlite::params_from_iter(chunk.iter().copied()),
+                    row_from_sql,
+                )
+                .map_err(sql_err)?;
+            for r in rows {
+                out.push(r.map_err(sql_err)?);
+            }
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
     }
 
     /// Apply `changes` in one `BEGIN IMMEDIATE` transaction, logging each
@@ -556,6 +598,18 @@ fn read_fts_state(conn: &Connection) -> Result<(bool, i64), Error> {
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
     Ok((complete, last_id))
+}
+
+fn row_from_sql(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
+    // Stored as SQLite's signed 64-bit integers; bit-cast back.
+    Ok(FileRow {
+        path: r.get(0)?,
+        ino: r.get::<_, i64>(1)? as u64,
+        ctime_ns: r.get(2)?,
+        mtime_ns: r.get(3)?,
+        size: r.get::<_, i64>(4)? as u64,
+        content: Arc::from(r.get::<_, Vec<u8>>(5)?),
+    })
 }
 
 /// The FTS5 query for the plain-text `query` (see [`IndexDb::search`]);

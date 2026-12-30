@@ -798,12 +798,16 @@ impl Workspace {
         let listed: Vec<String> = candidates.iter().cloned().collect();
         let contents = match index.as_mut() {
             Some(ix) => {
-                let rows: Vec<_> = ix
-                    .db
-                    .rows()?
-                    .into_iter()
-                    .filter(|r| candidates.contains(&r.path))
-                    .collect();
+                const POINT_LOOKUP_LIMIT: usize = 1024;
+                let rows: Vec<_> = if listed.len() <= POINT_LOOKUP_LIMIT {
+                    ix.db.rows_for_paths(&listed)?
+                } else {
+                    ix.db
+                        .rows()?
+                        .into_iter()
+                        .filter(|r| candidates.contains(&r.path))
+                        .collect()
+                };
                 let db = match ix.locks.role() {
                     mdroots_index::Role::Reconciler => Some(&mut ix.db),
                     mdroots_index::Role::Peer => None,

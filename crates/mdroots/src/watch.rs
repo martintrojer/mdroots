@@ -140,13 +140,13 @@ fn apply(ws: &Workspace, root: &Path, batch: Batch) {
         }
         return;
     }
-    let mut paths: Vec<PathBuf> = batch
-        .paths
+    let mut raw = batch.paths;
+    raw.sort();
+    raw.dedup();
+    let paths: Vec<PathBuf> = raw
         .into_iter()
         .filter(|p| relevant(ws.fs(), root, p))
         .collect();
-    paths.sort();
-    paths.dedup();
     if paths.is_empty() {
         return;
     }
