@@ -1009,7 +1009,7 @@ fn gen_body(rng: &mut Rng) -> String {
     // Tags (with possible duplicates in the same doc).
     let n_tags = rng.range(4);
     for _ in 0..n_tags {
-        out.push_str(rng.pick(TAGS));
+        out.push_str(rng.pick::<&str>(TAGS));
         out.push(' ');
     }
     out.push('\n');
