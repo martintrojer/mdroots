@@ -158,25 +158,31 @@ pub(crate) fn wiki_target(
     to_rel: &str,
     stem_first: bool,
 ) -> String {
+    let lands_wiki = |t: &str| lands(store, from_rel, to_rel, &format!("[[{t}]]"));
     let s = stem(to_rel);
-    let shared = || {
-        let s = s.to_lowercase();
-        store
-            .files()
-            .any(|f| f != to_rel && stem(f).to_lowercase() == s)
-    };
-    let dir = Path::new(from_rel).parent().unwrap_or(Path::new(""));
-    let path = drop_ext(to_rel).to_owned();
-    let mut c = Vec::new();
-    if stem_first && !shared() {
-        c.push(s.to_owned());
+    let try_stem = stem_first && !store.is_stem_shared(to_rel);
+    if try_stem && lands_wiki(s) {
+        return s.to_owned();
     }
-    c.extend([
-        path.clone(),
-        drop_ext(&relative_path(dir, Path::new(to_rel))).to_owned(),
-        format!("/{path}"),
-    ]);
-    first_landing(store, from_rel, to_rel, c, &|t| format!("[[{t}]]"))
+    let path = drop_ext(to_rel);
+    if lands_wiki(path) {
+        return path.to_owned();
+    }
+    let dir = Path::new(from_rel).parent().unwrap_or(Path::new(""));
+    let rel_str = relative_path(dir, Path::new(to_rel));
+    let rel_target = drop_ext(&rel_str);
+    if lands_wiki(rel_target) {
+        return rel_target.to_owned();
+    }
+    let rooted = format!("/{path}");
+    if lands_wiki(&rooted) {
+        return rooted;
+    }
+    if try_stem {
+        s.to_owned()
+    } else {
+        path.to_owned()
+    }
 }
 
 /// The first of `candidates` that, written by `as_link` in `from_rel`,
@@ -270,6 +276,13 @@ pub fn relative_path(from: &Path, to: &Path) -> String {
 /// decodes back to `path`.
 pub fn markdown_destination(path: &str) -> String {
     encode_destination(path, false)
+}
+
+/// Whether [`markdown_destination`] would percent-encode any character of `path`.
+pub(crate) fn needs_md_encoding(path: &str) -> bool {
+    path.bytes().any(|b| {
+        matches!(b, b'%' | b'#' | b'<' | b'>' | b'&' | b' ' | b'(' | b')') || b.is_ascii_control()
+    })
 }
 
 /// [`markdown_destination`], or inside `<…>` (`bracketed`), where space,

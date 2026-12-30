@@ -333,6 +333,10 @@ pub struct MemStore {
     free_ids: Vec<NoteId>,
     /// Each kind's keys and the notes they find.
     index: HashMap<KeyKind, Postings>,
+    /// Always-lowercase file stem -> number of indexed notes with that stem.
+    /// Maintained in O(1) on note add/remove so `is_stem_shared` never scans
+    /// the store or allocates postings.
+    stem_counts: HashMap<Box<str>, usize>,
     skipped: Vec<(String, Error)>,
     caches: Caches,
     /// Extra code-mention dirs, root-relative (see
@@ -484,6 +488,7 @@ impl MemStore {
             slots: Vec::new(),
             free_ids: Vec::new(),
             index: HashMap::new(),
+            stem_counts: HashMap::new(),
             skipped: Vec::new(),
             caches: Caches::default(),
             code_dirs: Vec::new(),
@@ -501,6 +506,32 @@ impl MemStore {
     /// Indexed notes (disk and overlay-only), sorted.
     pub fn files(&self) -> impl Iterator<Item = &str> {
         self.paths.keys().map(|p| &**p)
+    }
+
+    /// Number of indexed notes.
+    pub fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    /// Whether no notes are indexed.
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    /// Indexed notes with their current parse (overlay wins), sorted by path.
+    pub fn documents(&self) -> impl Iterator<Item = (&str, &Document)> {
+        self.paths
+            .iter()
+            .filter_map(|(p, &id)| Some((&**p, self.slot(id).entry.current()?)))
+    }
+
+    /// Whether another indexed note (other than `rel`) has the same file
+    /// stem, compared case-insensitively. Works whether or not `rel` itself
+    /// is indexed.
+    pub fn is_stem_shared(&self, rel: &str) -> bool {
+        let count = with_lower_stem(rel, |s| self.stem_counts.get(s).copied().unwrap_or(0));
+        let threshold = usize::from(self.paths.contains_key(rel));
+        count > threshold
     }
 
     fn entry(&self, root_rel: &str) -> Option<&Entry> {
@@ -912,6 +943,14 @@ impl MemStore {
                 self.paths.remove(rel);
                 self.slots[id as usize] = None;
                 self.free_ids.push(id);
+                with_lower_stem(rel, |s| {
+                    if let Some(c) = self.stem_counts.get_mut(s) {
+                        *c -= 1;
+                        if *c == 0 {
+                            self.stem_counts.remove(s);
+                        }
+                    }
+                });
                 id
             }
             (None, true) => self.add_slot(rel, fresh),
@@ -990,6 +1029,13 @@ impl MemStore {
             }
         };
         self.paths.insert(path, id);
+        with_lower_stem(rel, |s| {
+            if let Some(c) = self.stem_counts.get_mut(s) {
+                *c += 1;
+            } else {
+                self.stem_counts.insert(Box::from(s), 1);
+            }
+        });
         id
     }
 
@@ -1084,4 +1130,33 @@ fn invalid_path(rel: &str) -> Error {
 pub fn valid_rel(rel: &str) -> bool {
     rel.split('/')
         .all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+/// File name of a root-relative `/`-separated path without its last extension.
+fn rel_stem(rel: &str) -> &str {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    name.rsplit_once('.').map_or(name, |(s, _)| s)
+}
+
+/// Invoke `f` with the lowercase stem of `rel`, avoiding heap allocation for
+/// ASCII stems up to 256 bytes.
+fn with_lower_stem<R>(rel: &str, f: impl FnOnce(&str) -> R) -> R {
+    let s = rel_stem(rel);
+    if s.is_ascii() {
+        if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+            return f(s);
+        }
+        if s.len() <= 256 {
+            let mut buf = [0u8; 256];
+            for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let lower = std::str::from_utf8(&buf[..s.len()]).expect("ASCII is valid UTF-8");
+            return f(lower);
+        }
+        let lower = s.to_ascii_lowercase();
+        return f(&lower);
+    }
+    let lower = s.to_lowercase();
+    f(&lower)
 }
