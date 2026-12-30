@@ -110,7 +110,7 @@ impl Workspace {
         };
         let mut out = Vec::new();
         if !links.is_empty() {
-            let policy = store.policy(self.freshness() == Freshness::Lazy);
+            let policy = store.reporting_policy(self.freshness() == Freshness::Lazy);
             let mut diags = Vec::new();
             for link in &links {
                 cancel.check()?;

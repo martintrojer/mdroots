@@ -645,6 +645,17 @@ impl MemStore {
             .clone()
     }
 
+    /// A [`DiagnosticPolicy`] for reporting diagnostics
+    /// ([`DiagnosticPolicy::diagnostics`] /
+    /// [`DiagnosticPolicy::diagnostic_for_link`]): avoids scanning the vault
+    /// when the root's conventions pin broken-link severity (including
+    /// `dead-link = "none"`), leaving `resolved_share` as `None`. Delegates to
+    /// [`policy`](Self::policy) when severity depends on link resolution counts.
+    pub fn reporting_policy(&self, lazy: bool) -> DiagnosticPolicy {
+        DiagnosticPolicy::pinned_for_conventions(&self.conventions, lazy)
+            .unwrap_or_else(|| self.policy(lazy))
+    }
+
     fn build_policy_cache(&self, lazy: bool) -> PolicyCache {
         let mut per_note = vec![(0u32, 0u32); self.slots.len()];
         let (mut total, mut resolved) = (0u32, 0u32);

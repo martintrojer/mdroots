@@ -778,3 +778,231 @@ fn non_utf8_root_component_compares_bytes() {
         );
     }
 }
+
+#[test]
+fn ambiguous_ranking_parity_1000_candidates() {
+    fn segs(p: &str) -> Vec<&str> {
+        p.rfind('/')
+            .map_or("", |i| &p[..i])
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+    fn naive_distance(from: &str, to: &str) -> usize {
+        let a = segs(from);
+        let b = segs(to);
+        let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        a.len() + b.len() - 2 * common
+    }
+
+    let mut candidates = Vec::with_capacity(1002);
+    candidates.push("dup.md".to_owned());
+    candidates.push("a/b/c/dup.md".to_owned());
+    for i in 0..998 {
+        let path = match i % 6 {
+            0 => format!("a/b/c/d{i:03}/dup.md"),
+            1 => format!("a/b/x{i:03}/dup.md"),
+            2 => format!("a/y{i:03}/z/dup.md"),
+            3 => format!("p{i:03}/q/r/s/dup.md"),
+            4 => format!("top{i:03}/dup.md"),
+            _ => format!("a/b/c/sub/d{i:03}/dup.md"),
+        };
+        candidates.push(path);
+    }
+    // Include a duplicate entry to verify dedup parity too.
+    candidates.push("a/b/c/dup.md".to_owned());
+    candidates.push("dup.md".to_owned());
+
+    let mut keys = FakeKeys::default();
+    for c in &candidates {
+        keys = keys.with(KeyKind::Stem, "dup", c);
+    }
+    let env = FakeEnv::new(&[]);
+    let ctx = ResolveCtx::new(&env, &keys);
+    let link = wiki("dup");
+
+    for origin in ["a/b/c/origin.md", "origin.md", "a/b/origin.md"] {
+        let res = resolve(origin, &link, &ctx);
+        assert_eq!(res.status, Ambiguous, "origin={origin}");
+        assert_eq!(res.step, Some(Stem), "origin={origin}");
+
+        let mut expected = candidates.clone();
+        expected.sort_by(|a, b| {
+            naive_distance(origin, a)
+                .cmp(&naive_distance(origin, b))
+                .then_with(|| a.cmp(b))
+        });
+        expected.dedup();
+        assert_eq!(res.targets, expected, "origin={origin}");
+    }
+}
+
+#[test]
+fn lazy_ladder_step_parity_all_dialects_and_case_folding() {
+    // Org file & id links
+    let mut root = Root::new(&[], &[]);
+    root.env = FakeEnv::new(&["a.org", "nested/note.org", "idnote.org"]);
+    root.keys = FakeKeys::from_docs(
+        &[
+            ("a.org", ""),
+            ("nested/note.org", "* Heading\n"),
+            ("idnote.org", ":PROPERTIES:\n:ID: org-123\n:END:\n* Note\n"),
+        ],
+        true,
+    );
+    let org_doc = parse("[[file:nested/note.org]] [[id:org-123]]", Dialect::Org);
+    let org_links: Vec<_> = org_doc.links().collect();
+    assert_eq!(
+        hit(&root.r("a.org", org_links[0])),
+        (vec!["nested/note.org"], Some(FileRelative), Resolved)
+    );
+    assert_eq!(
+        hit(&root.r("a.org", org_links[1])),
+        (vec!["idnote.org"], Some(Id), Resolved)
+    );
+
+    // Site-rooted (docs_dir + SitePath)
+    let mut root = Root::new(&["index.md", "docs/guide/intro.md", "content/blog.md"], &[]);
+    root.keys = root
+        .keys
+        .with(KeyKind::SitePath, "custom/post", "content/blog.md");
+    let mut ctx = root.ctx();
+    ctx.docs_dir = Some("docs");
+    assert_eq!(
+        hit(&resolve("index.md", &md("/guide/intro"), &ctx)),
+        (vec!["docs/guide/intro.md"], Some(SiteRooted), Resolved)
+    );
+    assert_eq!(
+        hit(&resolve("index.md", &md("/custom/post"), &ctx)),
+        (vec!["content/blog.md"], Some(SiteRooted), Resolved)
+    );
+
+    // Logseq namespaces (both ___ and %2F)
+    let root = Root::new(&["index.md", "pages/a___b.md", "pages/c%2Fd.md"], &[]);
+    assert_eq!(
+        hit(&root.r("index.md", &wiki("a/b"))),
+        (vec!["pages/a___b.md"], Some(DialectTransform), Resolved)
+    );
+    assert_eq!(
+        hit(&root.r("index.md", &wiki("c/d"))),
+        (vec!["pages/c%2Fd.md"], Some(DialectTransform), Resolved)
+    );
+
+    // Title, alias, and case-insensitive folding
+    for case_sensitive in [true, false] {
+        let mut root = Root::new(&[], &[]);
+        root.env = FakeEnv::new(&["index.md", "notes/alpha.md", "notes/beta.md"]);
+        root.env.case_sensitive = case_sensitive;
+        root.keys = FakeKeys::from_docs(
+            &[
+                ("index.md", ""),
+                (
+                    "notes/alpha.md",
+                    "---\naliases: [My Alias]\n---\n# Alpha Title\n",
+                ),
+                ("notes/beta.md", "# Beta Heading\n"),
+            ],
+            case_sensitive,
+        );
+        assert_eq!(
+            hit(&root.r("index.md", &wiki("Beta Heading"))),
+            (vec!["notes/beta.md"], Some(Title), Resolved),
+            "case_sensitive={case_sensitive}"
+        );
+        assert_eq!(
+            hit(&root.r("index.md", &wiki("My Alias"))),
+            (vec!["notes/alpha.md"], Some(Alias), Resolved),
+            "case_sensitive={case_sensitive}"
+        );
+        if !case_sensitive {
+            assert_eq!(
+                hit(&root.r("index.md", &wiki("my alias"))),
+                (vec!["notes/alpha.md"], Some(Alias), Resolved)
+            );
+            assert_eq!(
+                hit(&root.r("index.md", &md("NOTES/ALPHA.md"))),
+                (vec!["notes/alpha.md"], Some(FileRelative), Resolved)
+            );
+        }
+    }
+}
+
+#[test]
+fn broken_md_link_on_disk_stat_deduplication() {
+    use std::sync::Mutex;
+
+    struct CountingEnv {
+        exists_calls: Mutex<Vec<String>>,
+        is_file_calls: Mutex<Vec<String>>,
+    }
+
+    impl CountingEnv {
+        fn new() -> Self {
+            CountingEnv {
+                exists_calls: Mutex::new(Vec::new()),
+                is_file_calls: Mutex::new(Vec::new()),
+            }
+        }
+        fn take_exists(&self) -> Vec<String> {
+            std::mem::take(&mut *self.exists_calls.lock().unwrap())
+        }
+        fn take_is_file(&self) -> Vec<String> {
+            std::mem::take(&mut *self.is_file_calls.lock().unwrap())
+        }
+    }
+
+    impl ResolveEnv for CountingEnv {
+        fn exists(&self, p: &str) -> bool {
+            self.exists_calls.lock().unwrap().push(p.to_owned());
+            false
+        }
+        fn is_file(&self, p: &str) -> bool {
+            self.is_file_calls.lock().unwrap().push(p.to_owned());
+            false
+        }
+        fn case_sensitive(&self) -> bool {
+            true
+        }
+        fn home_dir(&self) -> Option<&Path> {
+            None
+        }
+        fn read_config(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    let env = CountingEnv::new();
+    let keys = FakeKeys::default();
+    let ctx = ResolveCtx::new(&env, &keys);
+
+    // Broken `.md` link at vault root: exactly 1 stat ("missing.md")
+    let r = resolve("root.md", &md("missing.md"), &ctx);
+    assert_eq!(r.status, Broken);
+    assert_eq!(env.take_exists(), ["missing.md"]);
+    assert!(env.take_is_file().is_empty());
+
+    // Broken `.md` link in nested dir: exactly 2 stats (file-relative, then root-relative)
+    let r = resolve("sub/note.md", &md("missing.md"), &ctx);
+    assert_eq!(r.status, Broken);
+    assert_eq!(env.take_exists(), ["sub/missing.md", "missing.md"]);
+    assert!(env.take_is_file().is_empty());
+
+    // Broken extensionless markdown link at vault root: "missing" once in path_step,
+    // then only "missing.md" in on_disk (no duplicate "missing" stat!)
+    let r = resolve("root.md", &md("missing"), &ctx);
+    assert_eq!(r.status, Broken);
+    assert_eq!(env.take_exists(), ["missing", "missing.md"]);
+    assert!(env.take_is_file().is_empty());
+
+    // Broken wiki link at vault root: "missing" once, then "missing.md" once
+    let r = resolve("root.md", &wiki("missing"), &ctx);
+    assert_eq!(r.status, Broken);
+    assert_eq!(env.take_exists(), ["missing", "missing.md"]);
+    assert!(env.take_is_file().is_empty());
+
+    // Broken wiki link with explicit `.md` at vault root: exactly 1 stat ("missing.md")
+    let r = resolve("root.md", &wiki("missing.md"), &ctx);
+    assert_eq!(r.status, Broken);
+    assert_eq!(env.take_exists(), ["missing.md"]);
+    assert!(env.take_is_file().is_empty());
+}
