@@ -426,6 +426,9 @@ fn find_links(s: &str) -> Vec<RawLink> {
 /// boundaries; markers inside `links` are ignored.
 fn code_spans(s: &str, links: &[RawLink]) -> Vec<Range<usize>> {
     let b = s.as_bytes();
+    if memchr::memchr2(b'=', b'~', b).is_none() {
+        return Vec::new();
+    }
     let mut in_link = vec![false; b.len()];
     for l in links {
         in_link[l.range.clone()].iter_mut().for_each(|x| *x = true);
