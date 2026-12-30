@@ -2,7 +2,7 @@
 //! link queries answered through the resolve ladder. The store `default-features
 //! = false` embedders and tests use (docs/specs/library.md §2).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -104,14 +104,15 @@ pub enum AnchorStatus {
     Missing,
 }
 
-/// A link that reaches a note: (source note, index of the link in the
-/// source's [`Document::elements`]).
+/// A link that reaches a note: (source note, index of the [`Element::Link`]
+/// in the source's [`Document::elements`]).
 type Backlink = (NoteId, usize);
 
 /// Target note -> the links that reach it, sorted by source path, then
-/// link order. Ids are those of the store the index was built from; same-key
-/// edits patch it in place, while adds, deletes, and key-changing edits drop
-/// it.
+/// link order, plus deduplicated non-self forward (`out_edges`) and reverse
+/// (`in_edges`) adjacency lists for link-graph queries. Ids are those of the
+/// store the index was built from; same-key edits patch it in place, while
+/// adds, deletes, and key-changing edits drop it.
 struct Backlinks {
     /// Indexed by the target's [`NoteId`]. Every target of a counted
     /// Resolved or Ambiguous link is an indexed path: code mentions, the one
@@ -119,8 +120,14 @@ struct Backlinks {
     /// count (`counts`).
     by_target: Vec<Vec<Backlink>>,
     /// Indexed by the source's [`NoteId`]. Deduplicated target ids currently
-    /// containing at least one backlink from this source.
+    /// containing at least one backlink from this source (including self).
     outgoing: Vec<Vec<NoteId>>,
+    /// Indexed by the source's [`NoteId`]: deduplicated targets excluding
+    /// self-links, sorted by [`NoteId`] for O(log deg) membership checks.
+    out_edges: Vec<Vec<NoteId>>,
+    /// Indexed by the target's [`NoteId`]: deduplicated sources excluding
+    /// self-links, in source path order.
+    in_edges: Vec<Vec<NoteId>>,
 }
 
 impl Backlinks {
@@ -135,7 +142,12 @@ impl Backlinks {
         for to in old_targets {
             self.by_target[to as usize].retain(|&(from, _)| from != id);
         }
+        let old_out = std::mem::take(&mut self.out_edges[id as usize]);
+        for to in old_out {
+            self.in_edges[to as usize].retain(|&from| from != id);
+        }
         let out_targets = &mut self.outgoing[id as usize];
+        let out_edges = &mut self.out_edges[id as usize];
         let mut rest = edges.as_slice();
         while let Some(&(to, _)) = rest.first() {
             let n = rest.partition_point(|&(t, _)| t == to);
@@ -151,6 +163,18 @@ impl Backlinks {
                 p < rel
             });
             bucket.splice(pos..pos, run.iter().map(|&(_, i)| (id, i)));
+            if to != id {
+                out_edges.push(to);
+                let in_bucket = &mut self.in_edges[to as usize];
+                let in_pos = in_bucket.partition_point(|&from| {
+                    let p = &*slots[from as usize]
+                        .as_ref()
+                        .expect("an indexed note has a slot")
+                        .path;
+                    p < rel
+                });
+                in_bucket.insert(in_pos, id);
+            }
         }
     }
 }
@@ -640,17 +664,20 @@ impl MemStore {
         }
     }
 
+    fn backlinks_index(&self) -> &Backlinks {
+        self.caches.backlinks.get_or_init(|| {
+            self.build_backlinks_cancellable(None)
+                .expect("uncancellable backlinks build cannot fail")
+        })
+    }
+
     /// Links from any note whose targets include `root_rel` (Resolved or
     /// Ambiguous), in referencing contexts only; sorted by source path,
     /// then link order. Answered from a reverse index of every note's
     /// links, built on first use, patched incrementally on same-key edits,
     /// and dropped on other content changes.
     pub fn backlinks(&self, root_rel: &str) -> Vec<(String, Link)> {
-        let index = self.caches.backlinks.get_or_init(|| {
-            self.build_backlinks_cancellable(None)
-                .expect("uncancellable backlinks build cannot fail")
-        });
-        self.backlinks_from(index, root_rel)
+        self.backlinks_from(self.backlinks_index(), root_rel)
     }
 
     /// Like [`backlinks`](Self::backlinks), but checks `cancel` per note when
@@ -685,12 +712,105 @@ impl MemStore {
             .flatten()
             .filter_map(|&(from, elem_idx)| {
                 let slot = self.slot(from);
-                let l = match slot.entry.current()?.elements().get(elem_idx)? {
-                    Element::Link(l) => l,
-                    _ => return None,
+                let Element::Link(l) = slot.entry.current()?.elements().get(elem_idx)? else {
+                    return None;
                 };
                 Some((slot.path.to_string(), l.clone()))
             })
+            .collect()
+    }
+
+    /// Indexed notes that `root_rel` links to (deduplicated, no self-link),
+    /// answered from the cached backlink index. Unsorted; callers wanting
+    /// `Path` order must sort.
+    pub fn graph_out(&self, root_rel: &str) -> Vec<&str> {
+        let Some(&id) = self.paths.get(root_rel) else {
+            return Vec::new();
+        };
+        let index = self.backlinks_index();
+        index.out_edges[id as usize]
+            .iter()
+            .map(|&to| &*self.slot(to).path)
+            .collect()
+    }
+
+    /// Indexed notes that link to `root_rel` (deduplicated, no self-link),
+    /// answered from the cached backlink index. Unsorted by `Path`; callers
+    /// wanting `Path` order must sort.
+    pub fn graph_in(&self, root_rel: &str) -> Vec<&str> {
+        let Some(&id) = self.paths.get(root_rel) else {
+            return Vec::new();
+        };
+        let index = self.backlinks_index();
+        index.in_edges[id as usize]
+            .iter()
+            .map(|&from| &*self.slot(from).path)
+            .collect()
+    }
+
+    /// Indexed notes with no incoming non-self link, answered from the
+    /// cached backlink index.
+    pub fn graph_orphans(&self) -> Vec<&str> {
+        let index = self.backlinks_index();
+        self.paths
+            .iter()
+            .filter(|&(_, &id)| index.in_edges[id as usize].is_empty())
+            .map(|(p, _)| &**p)
+            .collect()
+    }
+
+    /// `(from, to)` pairs where `from` links to `to` (non-self) and `to`
+    /// does not link back, answered from the cached backlink index.
+    pub fn graph_missing_backlinks(&self) -> Vec<(&str, &str)> {
+        let index = self.backlinks_index();
+        let mut pairs = Vec::new();
+        for (from, &a) in &self.paths {
+            for &b in &index.out_edges[a as usize] {
+                if index.out_edges[b as usize].binary_search(&a).is_err() {
+                    pairs.push((&**from, &*self.slot(b).path));
+                }
+            }
+        }
+        pairs
+    }
+
+    /// Notes reachable from `root_rel` by a directed two-hop path
+    /// (`root_rel → k → m` or `m → k → root_rel`), excluding `root_rel` and
+    /// its direct neighbours in either direction, each paired with its count
+    /// of distinct intermediaries `k` across both directions. Unsorted.
+    pub fn graph_related(&self, root_rel: &str) -> Vec<(&str, usize)> {
+        let Some(&start) = self.paths.get(root_rel) else {
+            return Vec::new();
+        };
+        let index = self.backlinks_index();
+        let start_out = &index.out_edges[start as usize];
+        let start_in = &index.in_edges[start as usize];
+        if start_out.is_empty() && start_in.is_empty() {
+            return Vec::new();
+        }
+        let mut excluded: HashSet<NoteId> =
+            HashSet::with_capacity(1 + start_out.len() + start_in.len());
+        excluded.insert(start);
+        excluded.extend(start_out.iter().copied());
+        excluded.extend(start_in.iter().copied());
+
+        let mut via: HashMap<NoteId, HashSet<NoteId>> = HashMap::new();
+        for &k in start_out {
+            for &m in &index.out_edges[k as usize] {
+                if !excluded.contains(&m) {
+                    via.entry(m).or_default().insert(k);
+                }
+            }
+        }
+        for &k in start_in {
+            for &m in &index.in_edges[k as usize] {
+                if !excluded.contains(&m) {
+                    via.entry(m).or_default().insert(k);
+                }
+            }
+        }
+        via.into_iter()
+            .map(|(m, ks)| (&*self.slot(m).path, ks.len()))
             .collect()
     }
 
@@ -810,13 +930,16 @@ impl MemStore {
         edges
     }
 
-    /// Iterates sources in path order, so every bucket is sorted by source
-    /// path, then link order.
+    /// Iterates sources in path order, so every `by_target` and `in_edges`
+    /// bucket is sorted by source path (and `by_target` by link order within
+    /// each source).
     fn build_backlinks_cancellable(&self, cancel: Option<&Cancel>) -> Result<Backlinks, Error> {
         let n = self.slots.len();
         let mut out = Backlinks {
             by_target: vec![Vec::new(); n],
             outgoing: vec![Vec::new(); n],
+            out_edges: vec![Vec::new(); n],
+            in_edges: vec![Vec::new(); n],
         };
         for (from, &id) in &self.paths {
             if let Some(cancel) = cancel {
@@ -826,8 +949,11 @@ impl MemStore {
                 continue;
             };
             let out_targets = &mut out.outgoing[id as usize];
+            let outs = &mut out.out_edges[id as usize];
             for (elem_idx, elem) in doc.elements().iter().enumerate() {
-                let Element::Link(l) = elem else { continue };
+                let Element::Link(l) = elem else {
+                    continue;
+                };
                 if !counts(l) {
                     continue;
                 }
@@ -844,14 +970,24 @@ impl MemStore {
                     if let Some(&to) = to {
                         out.by_target[to as usize].push((id, elem_idx));
                         out_targets.push(to);
+                        if to != id {
+                            outs.push(to);
+                        }
                     }
                 }
             }
             out_targets.sort_unstable();
             out_targets.dedup();
+            outs.sort_unstable();
+            outs.dedup();
+            outs.shrink_to_fit();
+            for &to in outs.iter() {
+                out.in_edges[to as usize].push(id);
+            }
         }
         out.by_target.iter_mut().for_each(Vec::shrink_to_fit);
         out.outgoing.iter_mut().for_each(Vec::shrink_to_fit);
+        out.in_edges.iter_mut().for_each(Vec::shrink_to_fit);
         Ok(out)
     }
 

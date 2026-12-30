@@ -346,3 +346,114 @@ fn graph_queries_stay_fast_on_3000_notes() {
     eprintln!("graph queries on {N} notes: {took:?}");
     assert!(took.as_secs() < 10, "took {took:?}");
 }
+
+/// `a/z.md` sorts before `a-b.md` as a `PathBuf` (`"a"` < `"a-b.md"`),
+/// whereas as a `String` `'-'` (45) < `'/'` (47) would put `a-b.md` first.
+/// Every graph query must preserve `PathBuf` order.
+#[test]
+fn graph_queries_sort_by_pathbuf_not_string() {
+    // Hub links to both `a-b.md` and `a/z.md`, and both link to `target.md`.
+    // For `related`, `origin.md -> mid.md -> {a-b.md, a/z.md}` gives equal
+    // score 1 to both, exercising the PathBuf tie-breaker.
+    // `orphan-a-b.md` vs `orphan-a/z.md` have no incoming links.
+    let w = open(&[
+        ("hub.md", "[[a-b]] [[a/z]]\n"),
+        ("a-b.md", "[[target]]\n"),
+        ("a/z.md", "[[target]]\n"),
+        ("target.md", ""),
+        ("origin.md", "[[mid]]\n"),
+        ("mid.md", "[[a-b]] [[a/z]]\n"),
+        ("orphan-a-b.md", ""),
+        ("orphan-a/z.md", ""),
+    ]);
+
+    let paths = |v: Vec<mdroots::NoteSummary>| names(v.into_iter().map(|n| n.path));
+
+    // Confirm the PathBuf order assumption itself.
+    assert!(Path::new("/v/a/z.md") < Path::new("/v/a-b.md"));
+    assert!("/v/a-b.md" < "/v/a/z.md");
+
+    assert_eq!(
+        paths(w.links_from(&v("hub.md")).unwrap()),
+        ["a/z.md", "a-b.md"]
+    );
+    assert_eq!(
+        paths(w.links_to(&v("target.md")).unwrap()),
+        ["a/z.md", "a-b.md"]
+    );
+    assert_eq!(
+        scored(&w, "origin.md"),
+        [("a/z.md".into(), 1), ("a-b.md".into(), 1)]
+    );
+    assert_eq!(
+        orphans(&w),
+        ["hub.md", "origin.md", "orphan-a/z.md", "orphan-a-b.md"]
+    );
+    assert_eq!(
+        pairs(&w),
+        [
+            ("a/z.md".into(), "target.md".into()),
+            ("a-b.md".into(), "target.md".into()),
+            ("hub.md".into(), "a/z.md".into()),
+            ("hub.md".into(), "a-b.md".into()),
+            ("mid.md".into(), "a/z.md".into()),
+            ("mid.md".into(), "a-b.md".into()),
+            ("origin.md".into(), "mid.md".into()),
+        ]
+    );
+}
+
+/// A MOC note with 2,000 links stays linear O(K) instead of O(K^2) across
+/// both graph queries and `Workspace::backlinks`.
+#[test]
+fn moc_note_with_2000_links_stays_linear() {
+    const K: usize = 2_000;
+    let mut moc = String::from("# MOC\n\n");
+    let mut texts: Vec<(String, String)> = Vec::with_capacity(K + 1);
+    for i in 0..K {
+        moc.push_str(&format!("- [[t{i}]]\n"));
+        texts.push((format!("t{i}.md"), format!("# T{i}\n")));
+    }
+    texts.push(("moc.md".into(), moc));
+    let files: Vec<(&str, &str)> = texts
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let w = open(&files);
+
+    let t = Instant::now();
+    assert_eq!(w.links_from(&v("moc.md")).unwrap().len(), K);
+    assert_eq!(w.links_to(&v("t1999.md")).unwrap().len(), 1);
+    assert_eq!(orphans(&w), ["moc.md"]);
+    assert_eq!(w.missing_backlinks().unwrap().len(), K);
+    assert_eq!(w.backlinks(&v("t1999.md")).unwrap().len(), 1);
+    let took = t.elapsed();
+    eprintln!("MOC with {K} links: {took:?}");
+    assert!(took.as_secs() < 5, "took {took:?}");
+}
+
+#[test]
+fn unindexed_path_inside_root_returns_empty_and_outside_returns_unsupported() {
+    let w = open(&[("a.md", "[[b]]\n"), ("b.md", "")]);
+
+    // Unindexed / missing path inside the root: empty, not an error.
+    let missing = v("not-indexed.md");
+    assert!(w.links_from(&missing).unwrap().is_empty());
+    assert!(w.links_to(&missing).unwrap().is_empty());
+    assert!(w.related(&missing).unwrap().is_empty());
+
+    // Outside the root: Unsupported for all path-taking graph queries.
+    let outside = Path::new("/elsewhere/x.md");
+    assert_eq!(
+        w.links_from(outside).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        w.links_to(outside).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        w.related(outside).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+}
