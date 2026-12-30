@@ -1,6 +1,6 @@
 //! GitHub-style heading slugs (github-slugger rules).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use unicode_general_category::{GeneralCategory, get_general_category};
 
@@ -42,4 +42,38 @@ pub fn unique(base: &str, used: &mut HashSet<String>) -> String {
     };
     used.insert(slug.clone());
     slug
+}
+
+/// Amortized O(1) duplicate-slug generator matching [`unique`] exactly.
+#[derive(Default)]
+pub(crate) struct Slugger {
+    /// Every issued slug is a key; its value is the next suffix `n` to probe
+    /// when that slug is requested again as a base.
+    next: HashMap<String, usize>,
+}
+
+impl Slugger {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn unique(&mut self, base: &str) -> String {
+        let Some(&start) = self.next.get(base) else {
+            self.next.insert(base.to_owned(), 1);
+            return base.to_owned();
+        };
+        let mut n = start;
+        let slug = loop {
+            let candidate = format!("{base}-{n}");
+            n += 1;
+            if !self.next.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        if let Some(slot) = self.next.get_mut(base) {
+            *slot = n;
+        }
+        self.next.insert(slug.clone(), 1);
+        slug
+    }
 }

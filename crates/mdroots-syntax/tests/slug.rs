@@ -51,3 +51,34 @@ fn unique_counts_up() {
     assert_eq!(slug::unique("a-1", &mut used), "a-1-1");
     assert_eq!(slug::github("  Hello, World!  "), "hello-world");
 }
+
+#[test]
+fn slugger_skips_preexisting_suffixed_slug() {
+    let md_doc = parse("# foo-1\n# foo\n# foo\n# foo\n", Dialect::Markdown);
+    let md_slugs: Vec<&str> = md_doc.headings().map(|h| &*h.slug).collect();
+    assert_eq!(md_slugs, ["foo-1", "foo", "foo-2", "foo-3"]);
+
+    let org_doc = parse("* foo-1\n* foo\n* foo\n* foo\n", Dialect::Org);
+    let org_slugs: Vec<&str> = org_doc.headings().map(|h| &*h.slug).collect();
+    assert_eq!(org_slugs, ["foo-1", "foo", "foo-2", "foo-3"]);
+}
+
+#[test]
+fn many_duplicate_headings_are_linear() {
+    let n = 5_000;
+    let md_src = "# dup\n".repeat(n);
+    let md_doc = parse(&md_src, Dialect::Markdown);
+    let md_slugs: Vec<&str> = md_doc.headings().map(|h| &*h.slug).collect();
+    assert_eq!(md_slugs.len(), n);
+    assert_eq!(md_slugs[0], "dup");
+    assert_eq!(md_slugs[1], "dup-1");
+    assert_eq!(md_slugs[n - 1], format!("dup-{}", n - 1));
+
+    let org_src = "* dup\n".repeat(n);
+    let org_doc = parse(&org_src, Dialect::Org);
+    let org_slugs: Vec<&str> = org_doc.headings().map(|h| &*h.slug).collect();
+    assert_eq!(org_slugs.len(), n);
+    assert_eq!(org_slugs[0], "dup");
+    assert_eq!(org_slugs[1], "dup-1");
+    assert_eq!(org_slugs[n - 1], format!("dup-{}", n - 1));
+}

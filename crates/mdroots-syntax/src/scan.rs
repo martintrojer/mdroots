@@ -484,12 +484,21 @@ impl Seg<'_> {
     fn html(&mut self) {
         let off = self.seg.start;
         let text = self.text();
+        let Some(last_gt) = text.rfind('>') else {
+            return;
+        };
         let mut found = Vec::new();
+        let mut failed = Vec::new();
+        let mut visited = Vec::new();
         let mut i = 0;
         while let Some(p) = text[i..].find('<') {
             let at = i + p;
+            if at >= last_gt {
+                break;
+            }
             i = at + 1;
-            if let Some((val, end)) = html_link(text, at) {
+            if let Some((val, end)) = html_link_cached(text, at, Some((&mut failed, &mut visited)))
+            {
                 found.push((val, off + at..off + end));
                 i = end;
             }
@@ -599,13 +608,28 @@ fn tokens(text: &str) -> impl Iterator<Item = (usize, &str)> {
 
 /// Strip trailing punctuation from a URL; `)` only while unbalanced.
 fn trim_url(mut u: &str) -> &str {
+    let mut parens: Option<(usize, usize)> = None;
     loop {
         let Some(c) = u.chars().next_back() else {
             return u;
         };
         let strip = match c {
             '.' | ',' | ';' | ':' | '!' | '?' | '[' | ']' | '*' | '\'' => true,
-            ')' => u.matches('(').count() < u.matches(')').count(),
+            ')' => {
+                let (open, close) = *parens.get_or_insert_with(|| {
+                    u.bytes().fold((0, 0), |(o, cl), b| match b {
+                        b'(' => (o + 1, cl),
+                        b')' => (o, cl + 1),
+                        _ => (o, cl),
+                    })
+                });
+                if open < close {
+                    parens = Some((open, close - 1));
+                    true
+                } else {
+                    false
+                }
+            }
             _ => false,
         };
         if !strip {
@@ -736,10 +760,31 @@ fn shortcode(
 /// name, never by matching its value elsewhere in the tag. `None` when
 /// `tag` is not such a link or the value is empty.
 pub fn html_destination(tag: &str) -> Option<Range<usize>> {
-    html_link(tag, 0).map(|(v, _)| v)
+    html_link_cached(tag, 0, None).map(|(v, _)| v)
 }
 
-fn html_link(text: &str, at: usize) -> Option<(Range<usize>, usize)> {
+/// Bitflags for `html_link_cached` attribute-start memoization.
+const HTML_FAIL_UNCLOSED: u8 = 1 << 0;
+const HTML_FAIL_NO_HREF: u8 = 1 << 1;
+const HTML_FAIL_NO_SRC: u8 = 1 << 2;
+
+fn mark_html_failed(failed: &mut Vec<u8>, len: usize, positions: &[usize], flag: u8) {
+    if positions.is_empty() {
+        return;
+    }
+    if failed.is_empty() {
+        failed.resize(len, 0);
+    }
+    for &pos in positions {
+        failed[pos] |= flag;
+    }
+}
+
+fn html_link_cached(
+    text: &str,
+    at: usize,
+    mut cache: Option<(&mut Vec<u8>, &mut Vec<usize>)>,
+) -> Option<(Range<usize>, usize)> {
     let b = text.as_bytes();
     let mut i = at + 1;
     let n0 = i;
@@ -747,29 +792,53 @@ fn html_link(text: &str, at: usize) -> Option<(Range<usize>, usize)> {
         i += 1;
     }
     let name = &text[n0..i];
-    let want = if name.eq_ignore_ascii_case("a") {
-        "href"
+    let (want, fail_flag) = if name.eq_ignore_ascii_case("a") {
+        ("href", HTML_FAIL_NO_HREF)
     } else if name.eq_ignore_ascii_case("img") {
-        "src"
+        ("src", HTML_FAIL_NO_SRC)
     } else {
         return None;
     };
     if !b.get(i).is_some_and(|c| c.is_ascii_whitespace()) {
         return None;
     }
-    let mut hit = None;
+    if let Some((_, visited)) = cache.as_mut() {
+        visited.clear();
+    }
+    let mut hit: Option<Range<usize>> = None;
+    // Positions in `visited[no_want_from..]` have no non-empty `want` attribute
+    // seen after them in this scan.
+    let mut no_want_from = 0usize;
     loop {
         while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
         }
         match b.get(i) {
-            None => return None,
-            Some(b'>') => break,
-            Some(b'/') => {
-                i += 1;
-                continue;
+            None => {
+                if let Some((failed, visited)) = cache {
+                    mark_html_failed(failed, b.len(), visited, HTML_FAIL_UNCLOSED);
+                }
+                return None;
             }
+            Some(b'>') => break,
             _ => {}
+        }
+        if let Some((failed, visited)) = cache.as_mut() {
+            if let Some(&f) = failed.get(i) {
+                if f & HTML_FAIL_UNCLOSED != 0 {
+                    mark_html_failed(failed, b.len(), visited, HTML_FAIL_UNCLOSED);
+                    return None;
+                }
+                if hit.as_ref().is_none_or(|v| v.is_empty()) && (f & fail_flag != 0) {
+                    mark_html_failed(failed, b.len(), &visited[no_want_from..], fail_flag);
+                    return None;
+                }
+            }
+            visited.push(i);
+        }
+        if b[i] == b'/' {
+            i += 1;
+            continue;
         }
         let a0 = i;
         while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'=' | b'>' | b'/') {
@@ -789,7 +858,12 @@ fn html_link(text: &str, at: usize) -> Option<(Range<usize>, usize)> {
         let val = match b.get(i) {
             Some(&q @ (b'"' | b'\'')) => {
                 let s = i + 1;
-                let n = b[s..].iter().position(|&c| c == q)?;
+                let Some(n) = b[s..].iter().position(|&c| c == q) else {
+                    if let Some((failed, visited)) = cache {
+                        mark_html_failed(failed, b.len(), visited, HTML_FAIL_UNCLOSED);
+                    }
+                    return None;
+                };
                 i = s + n + 1;
                 s..s + n
             }
@@ -801,11 +875,23 @@ fn html_link(text: &str, at: usize) -> Option<(Range<usize>, usize)> {
                 s..i
             }
         };
-        if hit.is_none() && attr.eq_ignore_ascii_case(want) {
-            hit = Some(val);
+        if attr.eq_ignore_ascii_case(want) {
+            if !val.is_empty()
+                && let Some((_, visited)) = cache.as_ref()
+            {
+                no_want_from = visited.len();
+            }
+            if hit.is_none() {
+                hit = Some(val);
+            }
         }
     }
-    let val = hit.filter(|v| !v.is_empty())?;
+    let Some(val) = hit.filter(|v| !v.is_empty()) else {
+        if let Some((failed, visited)) = cache {
+            mark_html_failed(failed, b.len(), &visited[no_want_from..], fail_flag);
+        }
+        return None;
+    };
     Some((val, i + 1))
 }
 
