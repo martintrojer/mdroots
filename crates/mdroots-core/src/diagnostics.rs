@@ -9,7 +9,7 @@
 
 use std::ops::Range;
 
-use mdroots_resolve::dialect::{Severity, VoteResult, link_severity};
+use mdroots_resolve::dialect::{RootConventions, Severity, VoteResult, link_severity};
 use mdroots_resolve::ladder::{LinkStatus, Resolution};
 use mdroots_syntax::{Anchor, Confidence, FieldValue, Link, LinkKind};
 
@@ -66,38 +66,11 @@ impl DiagnosticPolicy {
     pub fn for_store(store: &MemStore, lazy: bool) -> DiagnosticPolicy {
         let (mut total, mut resolved) = (0u32, 0u32);
         for rel in store.files() {
-            for (l, r) in store.links(rel) {
-                if !diagnosable(&l) || r.status == LinkStatus::External {
-                    continue;
-                }
-                if lazy && !stat_checkable(&l) {
-                    continue;
-                }
-                total += 1;
-                if matches!(
-                    r.status,
-                    LinkStatus::Resolved | LinkStatus::Ambiguous | LinkStatus::Unindexed
-                ) {
-                    resolved += 1;
-                }
-            }
+            let (t, r) = policy_note_counts(store, rel, lazy);
+            total += t;
+            resolved += r;
         }
-        let resolved_share = (total > 0).then(|| f64::from(resolved) / f64::from(total));
-        let conv = store.conventions();
-        let broken = match conv.dead_link_off {
-            true => None,
-            false => {
-                let mut vote = VoteResult::default();
-                vote.explicit_links = total;
-                vote.resolved_share = resolved_share.unwrap_or(1.0) as f32;
-                Some(link_severity(conv, &vote))
-            }
-        };
-        DiagnosticPolicy {
-            broken,
-            resolved_share,
-            lazy,
-        }
+        policy_from_counts(total, resolved, store.conventions(), lazy)
     }
 
     /// Diagnostics for one indexed note, sorted by start offset (then by
@@ -209,6 +182,57 @@ impl DiagnosticPolicy {
             }
             _ => None,
         }
+    }
+}
+
+/// `(total, resolved)` policy link counts for one indexed note. Filters links
+/// before resolving and avoids cloning them.
+pub(crate) fn policy_note_counts(store: &MemStore, rel: &str, lazy: bool) -> (u32, u32) {
+    let Some(doc) = store.document(rel) else {
+        return (0, 0);
+    };
+    let (mut total, mut resolved) = (0u32, 0u32);
+    for l in doc.links() {
+        if !diagnosable(l) || (lazy && !stat_checkable(l)) {
+            continue;
+        }
+        let r = store.resolve_link(rel, l, false);
+        if r.status == LinkStatus::External {
+            continue;
+        }
+        total += 1;
+        if matches!(
+            r.status,
+            LinkStatus::Resolved | LinkStatus::Ambiguous | LinkStatus::Unindexed
+        ) {
+            resolved += 1;
+        }
+    }
+    (total, resolved)
+}
+
+/// Derive a [`DiagnosticPolicy`] from aggregate `(total, resolved)` counts
+/// using the exact `for_store` arithmetic (always computing `resolved_share`).
+pub(crate) fn policy_from_counts(
+    total: u32,
+    resolved: u32,
+    conv: &RootConventions,
+    lazy: bool,
+) -> DiagnosticPolicy {
+    let resolved_share = (total > 0).then(|| f64::from(resolved) / f64::from(total));
+    let broken = match conv.dead_link_off {
+        true => None,
+        false => {
+            let mut vote = VoteResult::default();
+            vote.explicit_links = total;
+            vote.resolved_share = resolved_share.unwrap_or(1.0) as f32;
+            Some(link_severity(conv, &vote))
+        }
+    };
+    DiagnosticPolicy {
+        broken,
+        resolved_share,
+        lazy,
     }
 }
 

@@ -6,17 +6,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use mdroots_resolve::dialect::{RootConventions, Vote, VoteResult, detect};
+use mdroots_resolve::dialect::{RootConventions, VoteResult, detect};
 use mdroots_resolve::env::ResolveEnv;
-use mdroots_resolve::keys::{KeyKind, KeyLookup, doc_keys};
+use mdroots_resolve::keys::{KeyKind, KeyLookup, ResolveStep, doc_keys};
 use mdroots_resolve::ladder::{LinkStatus, Resolution, ResolveCtx, resolve};
 use mdroots_resolve::normalize::percent_decode;
 use mdroots_syntax::{
-    Anchor, Context, Dialect, Document, Link, LinkKind, ParseOptions, parse_bytes, parse_with, slug,
+    Anchor, Confidence, Context, Dialect, Document, Link, LinkKind, ParseOptions, TagSyntax,
+    parse_bytes, parse_with, slug,
 };
 
 use crate::cancel::Cancel;
-use crate::diagnostics::DiagnosticPolicy;
+use crate::diagnostics::{DiagnosticPolicy, policy_from_counts, policy_note_counts};
 use crate::error::{Error, ErrorKind};
 use crate::fs::FileSystem;
 
@@ -108,28 +109,217 @@ pub enum AnchorStatus {
 type Backlink = (NoteId, usize);
 
 /// Target note -> the links that reach it, sorted by source path, then
-/// link order. Ids are those of the store the index was built from; every
-/// content change drops it.
+/// link order. Ids are those of the store the index was built from; same-key
+/// edits patch it in place, while adds, deletes, and key-changing edits drop
+/// it.
 struct Backlinks {
     /// Indexed by the target's [`NoteId`]. Every target of a counted
     /// Resolved or Ambiguous link is an indexed path: code mentions, the one
     /// resolution that keeps a written spelling, are inline code and never
     /// count (`counts`).
     by_target: Vec<Vec<Backlink>>,
+    /// Indexed by the source's [`NoteId`]. Deduplicated target ids currently
+    /// containing at least one backlink from this source.
+    outgoing: Vec<Vec<NoteId>>,
 }
 
-/// Whole-root results computed on first use and dropped on every content
-/// change (`replace`, which overlays and disk entries go through), so they
+impl Backlinks {
+    fn patch(
+        &mut self,
+        id: NoteId,
+        rel: &str,
+        edges: Vec<(NoteId, usize)>,
+        slots: &[Option<Slot>],
+    ) {
+        let old_targets = std::mem::take(&mut self.outgoing[id as usize]);
+        for to in old_targets {
+            self.by_target[to as usize].retain(|&(from, _)| from != id);
+        }
+        let out_targets = &mut self.outgoing[id as usize];
+        let mut rest = edges.as_slice();
+        while let Some(&(to, _)) = rest.first() {
+            let n = rest.partition_point(|&(t, _)| t == to);
+            let run = &rest[..n];
+            rest = &rest[n..];
+            out_targets.push(to);
+            let bucket = &mut self.by_target[to as usize];
+            let pos = bucket.partition_point(|&(from, _)| {
+                let p = &*slots[from as usize]
+                    .as_ref()
+                    .expect("an indexed note has a slot")
+                    .path;
+                p < rel
+            });
+            bucket.splice(pos..pos, run.iter().map(|&(_, i)| (id, i)));
+        }
+    }
+}
+
+/// Cached [`DiagnosticPolicy`] plus per-note `(total, resolved)` counts so
+/// same-key edits update the totals incrementally without re-resolving old
+/// text.
+struct PolicyCache {
+    lazy: bool,
+    total: u32,
+    resolved: u32,
+    /// Per-slot `(total, resolved)` counts, indexed by [`NoteId`].
+    per_note: Vec<(u32, u32)>,
+    policy: DiagnosticPolicy,
+}
+
+impl PolicyCache {
+    fn patch(&mut self, id: NoteId, new_counts: (u32, u32), conv: &RootConventions) {
+        let (old_t, old_r) = self.per_note[id as usize];
+        self.total = self.total - old_t + new_counts.0;
+        self.resolved = self.resolved - old_r + new_counts.1;
+        self.per_note[id as usize] = new_counts;
+        self.policy = policy_from_counts(self.total, self.resolved, conv, self.lazy);
+    }
+}
+
+const VOTE_STEP_ORDER: [ResolveStep; 4] = [
+    ResolveStep::FileRelative,
+    ResolveStep::RootRelative,
+    ResolveStep::Stem,
+    ResolveStep::Title,
+];
+
+fn vote_share(n: u32, d: u32) -> f32 {
+    if d == 0 { 0.0 } else { n as f32 / d as f32 }
+}
+
+/// One note's contribution to [`VoteCache`]. Kept separate from
+/// [`PolicyCache`] because on-disk (`Unindexed`) targets have `step: None`
+/// (counted as resolved by policy, not by vote).
+#[derive(Clone, Default)]
+struct NoteVote {
+    explicit_links: u32,
+    resolved: u32,
+    wiki: u32,
+    markdown: u32,
+    md_suffix: u32,
+    /// FileRelative, RootRelative, Stem, Title.
+    steps: [u32; 4],
+    one_h1: bool,
+    /// Sorted, deduplicated `#tag` names in this note.
+    hash_tags: Vec<String>,
+}
+
+/// Cached [`VoteResult`] plus aggregate counters, per-tag document counts,
+/// and per-note contributions so same-key edits patch it incrementally.
+#[derive(Default)]
+struct VoteCache {
+    explicit_links: u32,
+    resolved: u32,
+    wiki: u32,
+    markdown: u32,
+    md_suffix: u32,
+    steps: [u32; 4],
+    docs: u32,
+    docs_one_h1: u32,
+    hash_tag_counts: HashMap<String, usize>,
+    files_with_hash_tags: u32,
+    per_note: Vec<NoteVote>,
+    result: VoteResult,
+}
+
+impl VoteCache {
+    fn add_note(&mut self, nv: &NoteVote) {
+        self.docs += 1;
+        self.docs_one_h1 += u32::from(nv.one_h1);
+        if !nv.hash_tags.is_empty() {
+            self.files_with_hash_tags += 1;
+            for tag in &nv.hash_tags {
+                *self.hash_tag_counts.entry(tag.clone()).or_insert(0) += 1;
+            }
+        }
+        self.explicit_links += nv.explicit_links;
+        self.resolved += nv.resolved;
+        self.wiki += nv.wiki;
+        self.markdown += nv.markdown;
+        self.md_suffix += nv.md_suffix;
+        for (dst, &src) in self.steps.iter_mut().zip(&nv.steps) {
+            *dst += src;
+        }
+    }
+
+    fn remove_note(&mut self, nv: &NoteVote) {
+        self.docs -= 1;
+        self.docs_one_h1 -= u32::from(nv.one_h1);
+        if !nv.hash_tags.is_empty() {
+            self.files_with_hash_tags -= 1;
+            for tag in &nv.hash_tags {
+                if let Some(c) = self.hash_tag_counts.get_mut(tag) {
+                    *c -= 1;
+                    if *c == 0 {
+                        self.hash_tag_counts.remove(tag);
+                    }
+                }
+            }
+        }
+        self.explicit_links -= nv.explicit_links;
+        self.resolved -= nv.resolved;
+        self.wiki -= nv.wiki;
+        self.markdown -= nv.markdown;
+        self.md_suffix -= nv.md_suffix;
+        for (dst, &src) in self.steps.iter_mut().zip(&nv.steps) {
+            *dst -= src;
+        }
+    }
+
+    fn compute_result(&self) -> VoteResult {
+        let insert_style = {
+            let max = *self.steps.iter().max().unwrap_or(&0);
+            if max == 0 {
+                None
+            } else if self.steps[1] == max {
+                Some(ResolveStep::RootRelative)
+            } else {
+                VOTE_STEP_ORDER
+                    .iter()
+                    .zip(self.steps)
+                    .find(|(_, n)| *n == max)
+                    .map(|(s, _)| *s)
+            }
+        };
+        let mut out = VoteResult::default();
+        out.insert_style = insert_style;
+        out.wiki_share = vote_share(self.wiki, self.wiki + self.markdown);
+        out.md_suffix_share = vote_share(self.md_suffix, self.markdown);
+        out.h1_is_title = self.docs > 0 && self.docs_one_h1 * 10 >= self.docs * 7;
+        out.hashtags_seen = self.hash_tag_counts.len() >= 3 && self.files_with_hash_tags >= 2;
+        out.resolved_share = if self.explicit_links == 0 {
+            1.0
+        } else {
+            vote_share(self.resolved, self.explicit_links)
+        };
+        out.explicit_links = self.explicit_links;
+        out
+    }
+
+    fn patch(&mut self, id: NoteId, new_nv: NoteVote) {
+        let old_nv = std::mem::take(&mut self.per_note[id as usize]);
+        self.remove_note(&old_nv);
+        self.add_note(&new_nv);
+        self.per_note[id as usize] = new_nv;
+        self.result = self.compute_result();
+    }
+}
+
+/// Whole-root results computed on first use. Same-key edits (`replace` when
+/// the note was indexed before and after with unchanged [`doc_keys`]) patch
+/// already-built caches incrementally and leave unbuilt ones unbuilt; adds,
+/// deletes, key-changing edits, and `set_code_dirs` drop all caches, so they
 /// always match the current notes. Link targets that are files on disk but
 /// not notes (`Unindexed`) are not tracked: such a file appearing or
-/// disappearing shows only after the next content change, or in a new store
-/// (a refresh builds one).
+/// disappearing shows only after a cache rebuild or an edit to a linking
+/// note (a refresh builds a new store).
 #[derive(Default)]
 struct Caches {
     /// [`DiagnosticPolicy::for_store`], indexed by the `lazy` flag.
-    policy: [OnceLock<DiagnosticPolicy>; 2],
+    policy: [OnceLock<PolicyCache>; 2],
     backlinks: OnceLock<Backlinks>,
-    vote: OnceLock<VoteResult>,
+    vote: OnceLock<VoteCache>,
 }
 
 pub struct MemStore {
@@ -228,8 +418,9 @@ impl MemStore {
 
     /// Update notes in place from new disk bytes: `(path, Some(bytes))`
     /// replaces (or adds) a note's disk content, `(path, None)` drops it.
-    /// Overlays are kept and still win; other notes are untouched, and the
-    /// whole-root caches are dropped as on every content change. Invalid
+    /// Overlays are kept and still win; other notes are untouched. Same-key
+    /// edits patch already-built whole-root caches incrementally, while adds,
+    /// deletes, and key-changing edits drop them. Invalid
     /// paths and binary files go to [`skipped`](Self::skipped) (dropping
     /// any disk content they had); a path's earlier `skipped` entry is
     /// cleared. Returns the paths whose disk content changed, sorted (bytes
@@ -322,13 +513,6 @@ impl MemStore {
             .expect("an indexed note has a slot")
     }
 
-    /// Indexed notes with their entries, sorted by path.
-    fn entries(&self) -> impl Iterator<Item = (&str, &Entry)> {
-        self.paths
-            .iter()
-            .map(|(p, &id)| (&**p, &*self.slot(id).entry))
-    }
-
     /// Files that were not indexed, sorted by path: read errors (`Io`) and
     /// binary files (`Unsupported`).
     pub fn skipped(&self) -> &[(String, Error)] {
@@ -341,8 +525,10 @@ impl MemStore {
     }
 
     /// Replace a note's content with unsaved editor text; adds the note if
-    /// it is not indexed. Like every content change, drops the cached
-    /// [`policy`](Self::policy) and backlink index.
+    /// it is not indexed. Same-key edits patch already-built whole-root
+    /// caches ([`policy`](Self::policy), [`backlinks`](Self::backlinks),
+    /// [`vote`](Self::vote)) incrementally; adds and key-changing edits drop
+    /// them.
     pub fn set_overlay(&mut self, root_rel: &str, text: &str) {
         let doc = parse_with(text, &self.options(root_rel));
         self.replace(root_rel, |e| e.overlay = Some(doc));
@@ -394,18 +580,40 @@ impl MemStore {
     }
 
     /// The root's [`DiagnosticPolicy`]: [`DiagnosticPolicy::for_store`],
-    /// computed once per `lazy` flag and kept until the next content change
-    /// (see [`set_overlay`](Self::set_overlay)).
+    /// computed once per `lazy` flag, patched incrementally on same-key
+    /// edits, and dropped on other content changes (see
+    /// [`set_overlay`](Self::set_overlay)).
     pub fn policy(&self, lazy: bool) -> DiagnosticPolicy {
         self.caches.policy[usize::from(lazy)]
-            .get_or_init(|| DiagnosticPolicy::for_store(self, lazy))
+            .get_or_init(|| self.build_policy_cache(lazy))
+            .policy
             .clone()
+    }
+
+    fn build_policy_cache(&self, lazy: bool) -> PolicyCache {
+        let mut per_note = vec![(0u32, 0u32); self.slots.len()];
+        let (mut total, mut resolved) = (0u32, 0u32);
+        for (rel, &id) in &self.paths {
+            let (t, r) = policy_note_counts(self, rel, lazy);
+            per_note[id as usize] = (t, r);
+            total += t;
+            resolved += r;
+        }
+        let policy = policy_from_counts(total, resolved, &self.conventions, lazy);
+        PolicyCache {
+            lazy,
+            total,
+            resolved,
+            per_note,
+            policy,
+        }
     }
 
     /// Links from any note whose targets include `root_rel` (Resolved or
     /// Ambiguous), in referencing contexts only; sorted by source path,
     /// then link order. Answered from a reverse index of every note's
-    /// links, built on first use and kept until the next content change.
+    /// links, built on first use, patched incrementally on same-key edits,
+    /// and dropped on other content changes.
     pub fn backlinks(&self, root_rel: &str) -> Vec<(String, Link)> {
         let index = self.caches.backlinks.get_or_init(|| self.build_backlinks());
         let refs = self
@@ -422,42 +630,129 @@ impl MemStore {
             .collect()
     }
 
-    /// The root's convention [`Vote`] over the current notes (overlays
-    /// win; a lazy working set votes over what it holds): every note's
-    /// headings and tags, and its links in referencing contexts that are not
-    /// External (the [`DiagnosticPolicy::for_store`] filter), with the
-    /// ladder step that resolved them. Computed on first use and kept until
-    /// the next content change.
+    /// The root's convention [`Vote`](mdroots_resolve::dialect::Vote) over
+    /// the current notes (overlays win; a lazy working set votes over what
+    /// it holds): every note's headings and tags, and its links in
+    /// referencing contexts that are not External (the
+    /// [`DiagnosticPolicy::for_store`] filter), with the ladder step that
+    /// resolved them. Computed on first use, patched incrementally on
+    /// same-key edits, and dropped on other content changes.
     pub fn vote(&self) -> VoteResult {
         self.caches
             .vote
-            .get_or_init(|| {
-                let mut vote = Vote::new();
-                for (rel, e) in self.entries() {
-                    let Some(doc) = e.current() else { continue };
-                    vote.record_doc(doc);
-                    for l in doc.links().filter(|l| counts(l)) {
-                        let r = self.resolve_link(rel, l, false);
-                        if r.status != LinkStatus::External {
-                            vote.record_link(l, r.step);
-                        }
+            .get_or_init(|| self.build_vote_cache())
+            .result
+            .clone()
+    }
+
+    fn note_vote(&self, rel: &str, doc: &Document) -> NoteVote {
+        let mut nv = NoteVote {
+            one_h1: doc.headings().filter(|h| h.level == 1).count() == 1,
+            hash_tags: doc
+                .tags()
+                .filter(|t| t.syntax == TagSyntax::Hash)
+                .map(|t| t.name.clone())
+                .collect(),
+            ..NoteVote::default()
+        };
+        nv.hash_tags.sort();
+        nv.hash_tags.dedup();
+        for l in doc.links().filter(|l| counts(l)) {
+            if l.confidence != Confidence::Explicit {
+                continue;
+            }
+            let r = self.resolve_link(rel, l, false);
+            if r.status == LinkStatus::External {
+                continue;
+            }
+            nv.explicit_links += 1;
+            match l.kind {
+                LinkKind::Wiki => nv.wiki += 1,
+                LinkKind::Markdown => {
+                    nv.markdown += 1;
+                    if l.target().path().ends_with(".md") {
+                        nv.md_suffix += 1;
                     }
                 }
-                vote.result()
-            })
-            .clone()
+                _ => {}
+            }
+            // A bare wiki stem (`[[top]]`) that only resolved by joining the
+            // root is still written stem-style: root-relative needs a slash.
+            let step = match r.step {
+                Some(ResolveStep::RootRelative)
+                    if l.kind == LinkKind::Wiki && !l.target().path().contains('/') =>
+                {
+                    Some(ResolveStep::Stem)
+                }
+                s => s,
+            };
+            if let Some(step) = step {
+                nv.resolved += 1;
+                if let Some(i) = VOTE_STEP_ORDER.iter().position(|s| *s == step) {
+                    nv.steps[i] += 1;
+                }
+            }
+        }
+        nv
+    }
+
+    fn build_vote_cache(&self) -> VoteCache {
+        let mut cache = VoteCache {
+            per_note: vec![NoteVote::default(); self.slots.len()],
+            ..VoteCache::default()
+        };
+        for (rel, &id) in &self.paths {
+            let Some(doc) = self.slot(id).entry.current() else {
+                continue;
+            };
+            let nv = self.note_vote(rel, doc);
+            cache.add_note(&nv);
+            cache.per_note[id as usize] = nv;
+        }
+        cache.result = cache.compute_result();
+        cache
+    }
+
+    /// Counted Resolved/Ambiguous outgoing backlink edges of `id` at `rel`,
+    /// sorted by `(target_id, link_index)`.
+    fn note_backlink_edges(&self, rel: &str, id: NoteId) -> Vec<(NoteId, usize)> {
+        let Some(doc) = self.slot(id).entry.current() else {
+            return Vec::new();
+        };
+        let mut edges = Vec::new();
+        for (i, l) in doc.links().enumerate().filter(|(_, l)| counts(l)) {
+            let r = self.resolve_link(rel, l, false);
+            if !matches!(r.status, LinkStatus::Resolved | LinkStatus::Ambiguous) {
+                continue;
+            }
+            let mut targets = r.targets;
+            targets.sort();
+            targets.dedup();
+            for t in targets {
+                let to = self.paths.get(t.as_str());
+                debug_assert!(to.is_some(), "backlink target {t} is not indexed");
+                if let Some(&to) = to {
+                    edges.push((to, i));
+                }
+            }
+        }
+        edges.sort_unstable();
+        edges
     }
 
     /// Iterates sources in path order, so every bucket is sorted by source
     /// path, then link order.
     fn build_backlinks(&self) -> Backlinks {
+        let n = self.slots.len();
         let mut out = Backlinks {
-            by_target: vec![Vec::new(); self.slots.len()],
+            by_target: vec![Vec::new(); n],
+            outgoing: vec![Vec::new(); n],
         };
         for (from, &id) in &self.paths {
             let Some(doc) = self.slot(id).entry.current() else {
                 continue;
             };
+            let out_targets = &mut out.outgoing[id as usize];
             for (i, l) in doc.links().enumerate().filter(|(_, l)| counts(l)) {
                 let r = self.resolve_link(from, l, false);
                 if !matches!(r.status, LinkStatus::Resolved | LinkStatus::Ambiguous) {
@@ -471,11 +766,15 @@ impl MemStore {
                     debug_assert!(to.is_some(), "backlink target {t} is not indexed");
                     if let Some(&to) = to {
                         out.by_target[to as usize].push((id, i));
+                        out_targets.push(to);
                     }
                 }
             }
+            out_targets.sort_unstable();
+            out_targets.dedup();
         }
         out.by_target.iter_mut().for_each(Vec::shrink_to_fit);
+        out.outgoing.iter_mut().for_each(Vec::shrink_to_fit);
         out
     }
 
@@ -542,11 +841,13 @@ impl MemStore {
             .ok_or_else(|| Error::new(ErrorKind::Unsupported, format!("{rel}: binary file")))
     }
 
-    /// Apply `f` to the note's entry, re-index its keys and drop the
-    /// whole-root caches. A note that ends with neither a disk parse nor
-    /// an overlay is dropped and its slot freed for reuse.
+    /// Apply `f` to the note's entry and update the index and caches. When
+    /// the note was indexed before and after with unchanged [`doc_keys`],
+    /// already-built whole-root caches are patched incrementally and unbuilt
+    /// ones are left unbuilt; otherwise all caches are dropped. A note that
+    /// ends with neither a disk parse nor an overlay is dropped and its slot
+    /// freed for reuse.
     fn replace(&mut self, rel: &str, f: impl FnOnce(&mut Entry)) {
-        self.caches = Caches::default();
         let cs = self.env.case_sensitive;
         let found = self.paths.get(rel).copied();
         let mut fresh = Entry::default();
@@ -562,6 +863,16 @@ impl MemStore {
         f(entry);
         let new = keys(entry).unwrap_or_default();
         let indexed = entry.current().is_some();
+
+        if let Some(id) = found
+            && indexed
+            && old == new
+        {
+            self.patch_caches(id, rel);
+            return;
+        }
+
+        self.caches = Caches::default();
         let id = match (found, indexed) {
             (Some(id), true) => id,
             (Some(id), false) => {
@@ -594,6 +905,36 @@ impl MemStore {
                     postings.insert(key.into_boxed_str(), vec![id]);
                 }
             }
+        }
+    }
+
+    /// Incrementally patch whichever whole-root caches are already built for
+    /// a same-key edit of `id` at `rel`. Unbuilt caches remain unbuilt.
+    fn patch_caches(&mut self, id: NoteId, rel: &str) {
+        if self.caches.backlinks.get().is_some() {
+            let edges = self.note_backlink_edges(rel, id);
+            let slots = &self.slots;
+            let backlinks = self.caches.backlinks.get_mut().expect("checked");
+            backlinks.patch(id, rel, edges, slots);
+        }
+        for lazy in [false, true] {
+            let idx = usize::from(lazy);
+            if self.caches.policy[idx].get().is_some() {
+                let counts = policy_note_counts(self, rel, lazy);
+                let conv = &self.conventions;
+                let cache = self.caches.policy[idx].get_mut().expect("checked");
+                cache.patch(id, counts, conv);
+            }
+        }
+        if self.caches.vote.get().is_some() {
+            let doc = self
+                .slot(id)
+                .entry
+                .current()
+                .expect("an indexed note has a document");
+            let nv = self.note_vote(rel, doc);
+            let cache = self.caches.vote.get_mut().expect("checked");
+            cache.patch(id, nv);
         }
     }
 
