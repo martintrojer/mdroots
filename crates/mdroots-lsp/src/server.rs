@@ -1213,13 +1213,16 @@ fn check(
         let Some(uri) = uri::from_path(&path) else {
             continue;
         };
-        let text = ws.text(&path).unwrap_or_default();
-        let index = LineIndex::new(&text);
-        let diags: Vec<_> = setting
-            .apply(ws.diagnostics(&path, cancel)?)
-            .iter()
-            .map(|d| diagnostics::to_lsp(d, &index, &text, enc, &root))
-            .collect();
+        let raw = setting.apply(ws.diagnostics(&path, cancel)?);
+        let diags: Vec<_> = if raw.is_empty() {
+            Vec::new()
+        } else {
+            let text = ws.text(&path).unwrap_or_default();
+            let index = LineIndex::new(&text);
+            raw.iter()
+                .map(|d| diagnostics::to_lsp(d, &index, &text, enc, &root))
+                .collect()
+        };
         out.push(json!({ "uri": uri, "diagnostics": diags }));
     }
     Ok(Value::Array(out))

@@ -477,3 +477,59 @@ fn search_handles_latin1_non_utf8_content() {
     assert!(paths(&db, "updatedneedle").is_empty());
     db.quick_check().unwrap();
 }
+
+#[test]
+fn rows_for_paths_handles_empty_single_missing_case_dups_and_chunks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut db = IndexDb::open(&tmp.path().join("r.db")).unwrap();
+
+    // Empty DB and empty input.
+    assert_eq!(db.rows_for_paths(&[]).unwrap(), Vec::new());
+    assert_eq!(db.rows_for_paths(&["a.md".into()]).unwrap(), Vec::new());
+
+    // Populate >1000 rows so we cross multiple 500-item chunk boundaries.
+    let changes: Vec<Change> = (0..1200)
+        .map(|i| Change::Upsert(row(&format!("dir/{i:04}.md"), &format!("body {i}"))))
+        .collect();
+    db.apply(&changes).unwrap();
+
+    // Empty query on populated DB.
+    assert_eq!(db.rows_for_paths(&[]).unwrap(), Vec::new());
+
+    // Single hit, single miss, wrong-case miss.
+    assert_eq!(
+        db.rows_for_paths(&["dir/0042.md".into()]).unwrap(),
+        vec![row("dir/0042.md", "body 42")]
+    );
+    assert_eq!(
+        db.rows_for_paths(&["dir/9999.md".into()]).unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        db.rows_for_paths(&["DIR/0042.md".into()]).unwrap(),
+        Vec::new()
+    );
+
+    // Multi-chunk (>500), unsorted, with duplicates, missing paths, and wrong-case paths.
+    let mut query: Vec<String> = Vec::new();
+    for i in (0..1200).step_by(2).rev() {
+        query.push(format!("dir/{i:04}.md"));
+    }
+    // Add duplicates spanning chunks, missing, and wrong-case entries.
+    query.push("dir/0000.md".into());
+    query.push("dir/1198.md".into());
+    query.push("dir/missing.md".into());
+    query.push("DIR/0002.md".into());
+    assert!(query.len() > 500);
+
+    let got = db.rows_for_paths(&query).unwrap();
+    let want_set: std::collections::BTreeSet<String> = query.iter().cloned().collect();
+    let expected: Vec<FileRow> = db
+        .rows()
+        .unwrap()
+        .into_iter()
+        .filter(|r| want_set.contains(&r.path))
+        .collect();
+    assert_eq!(got.len(), 600);
+    assert_eq!(got, expected);
+}
