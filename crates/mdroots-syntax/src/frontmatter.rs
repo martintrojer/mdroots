@@ -68,13 +68,8 @@ fn read_block(
             if let Some(fields) = fields {
                 fields.extend(parsed.entries.iter().map(|e| to_field(e, &inner, None)));
             }
-            let mut ctx = Flatten {
-                src,
-                inner: inner.clone(),
-                kind,
-                out: &mut entries,
-            };
-            ctx.run(&[], parsed.entries);
+            let mut ctx = Flatten::new(src, inner.clone(), kind, &mut entries);
+            ctx.run(parsed.entries);
             parsed.error.or_else(|| {
                 (!parsed.parsed).then(|| "no `key: value` entries in the block".to_owned())
             })
@@ -156,11 +151,9 @@ fn to_field(e: &FmEntry, inner: &Range<usize>, parent: Option<&Range<usize>>) ->
 pub(crate) fn detect_unfenced(src: &str) -> Option<(Range<usize>, FrontmatterFormat)> {
     let base = if src.starts_with('\u{feff}') { 3 } else { 0 };
     let text = &src[base..];
-    let lines = lines(text);
     let shift = |end: usize| Some(base..base + end);
     let run = |f: fn(&str) -> Option<(&str, &str)>| {
-        lines
-            .iter()
+        iter_lines(text)
             .take_while(|(_, l)| f(l).is_some())
             .last()
             .map(|(at, l)| at + l.len())
@@ -169,12 +162,11 @@ pub(crate) fn detect_unfenced(src: &str) -> Option<(Range<usize>, FrontmatterFor
         return Some((shift(end)?, FrontmatterFormat::Logseq));
     }
     if text.starts_with('{') {
-        let close = lines.iter().find(|(_, l)| l.trim_end() == "}");
+        let close = iter_lines(text).find(|(_, l)| l.trim_end() == "}");
         return close.and_then(|(at, l)| Some((shift(at + l.len())?, FrontmatterFormat::Json)));
     }
     let end = run(mmd_line)?;
-    let blank_follows = lines
-        .iter()
+    let blank_follows = iter_lines(text)
         .find(|(at, _)| *at > end)
         .is_some_and(|(_, l)| l.trim().is_empty());
     blank_follows
@@ -568,16 +560,19 @@ fn clamp(src: &str, range: Range<usize>) -> Range<usize> {
     fix(range.start).min(end)..end
 }
 
+/// Lazy iterator over lines of `text` as `(offset, line without its line ending)`.
+fn iter_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut at = 0;
+    text.split_inclusive('\n').map(move |line| {
+        let r = (at, line.trim_end_matches(['\n', '\r']));
+        at += line.len();
+        r
+    })
+}
+
 /// Lines of `text` as `(offset, line without its line ending)`.
 fn lines(text: &str) -> Vec<(usize, &str)> {
-    let mut at = 0;
-    text.split_inclusive('\n')
-        .map(|line| {
-            let r = (at, line.trim_end_matches(['\n', '\r']));
-            at += line.len();
-            r
-        })
-        .collect()
+    iter_lines(text).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -646,84 +641,261 @@ fn scalar_value(s: &str) -> Value {
 // ---------------------------------------------------------------------------
 // YAML / TOML: the scan supplies keys and text, the parser the shapes.
 
-/// Flattens parsed entries into `a.b` keys with byte ranges in the
-/// document.
-struct Flatten<'a, 'o> {
+/// Fallback `find_key` call count before building the lazy word/newline index.
+const INDEX_THRESHOLD: usize = 8;
+
+/// Characters that bound a key in `find_key` (lead delimiters, quotes,
+/// separators). Keys free of these characters are exact maximal tokens in
+/// `LazyIndex::words`.
+fn is_key_delim(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '{' | ',' | '.' | '"' | '\'' | ':' | '=')
+}
+
+/// Lazily built word-position and newline index over a block's inner text.
+struct LazyIndex<'a> {
+    words: HashMap<&'a str, Vec<usize>>,
+    newlines: Vec<usize>,
+    first_line_start: usize,
+}
+
+impl<'a> LazyIndex<'a> {
+    fn build(src: &'a str, inner: &Range<usize>) -> Self {
+        let text = &src[inner.clone()];
+        let mut words: HashMap<&'a str, Vec<usize>> = HashMap::new();
+        let mut newlines = Vec::new();
+        let mut token_start: Option<usize> = None;
+        for (i, c) in text.char_indices() {
+            if c == '\n' {
+                newlines.push(inner.start + i);
+            }
+            if is_key_delim(c) {
+                if let Some(start) = token_start.take() {
+                    words
+                        .entry(&text[start..i])
+                        .or_default()
+                        .push(inner.start + start);
+                }
+            } else if token_start.is_none() {
+                token_start = Some(i);
+            }
+        }
+        if let Some(start) = token_start {
+            words
+                .entry(&text[start..])
+                .or_default()
+                .push(inner.start + start);
+        }
+        let first_line_start = src[..inner.start].rfind('\n').map_or(0, |i| i + 1);
+        Self {
+            words,
+            newlines,
+            first_line_start,
+        }
+    }
+
+    fn find_key(&self, src: &str, within: Range<usize>, key: &str) -> Option<(usize, usize)> {
+        let positions = self.words.get(key)?;
+        let start_idx = positions.partition_point(|&pos| pos < within.start);
+        let hay = &src[within.clone()];
+        for &abs_pos in &positions[start_idx..] {
+            let rel = abs_pos - within.start;
+            if rel + key.len() > hay.len() {
+                break;
+            }
+            if let Some((start, end)) = check_key_at(hay, rel, key.len()) {
+                return Some((within.start + start, within.start + end));
+            }
+        }
+        None
+    }
+
+    fn entry_end(&self, src: &str, at: usize, limit: usize) -> usize {
+        let mut idx = self.newlines.partition_point(|&nl| nl < at);
+        let line_start = if idx > 0 {
+            self.newlines[idx - 1] + 1
+        } else {
+            self.first_line_start
+        };
+        let indent = |l: &str| l.len() - l.trim_start_matches([' ', '\t']).len();
+        let base = indent(&src[line_start..limit.max(line_start)]);
+        let mut end = match self.newlines.get(idx) {
+            Some(&nl) if nl < limit => {
+                idx += 1;
+                nl
+            }
+            _ => limit,
+        };
+        while end < limit {
+            let next = end + 1;
+            let line_end = match self.newlines.get(idx) {
+                Some(&nl) if nl < limit => {
+                    idx += 1;
+                    nl
+                }
+                _ => limit,
+            };
+            let line = src[next..line_end].trim_end_matches('\r');
+            if !line.trim().is_empty() && indent(line) <= base {
+                break;
+            }
+            end = line_end;
+        }
+        end
+    }
+}
+
+/// Shared lazy lookup state for locating parser-only entries inside `inner`.
+struct Locator<'a> {
     src: &'a str,
     /// The block's text between its fences.
     inner: Range<usize>,
     kind: FmKind,
-    out: &'o mut Vec<Entry>,
+    /// Lazily precomputed TOML `[a.b]` section headers (first occurrence wins).
+    toml_headers: Option<HashMap<Vec<String>, Range<usize>>>,
+    /// Number of fallback `find_key` lookups performed in this block.
+    find_key_calls: usize,
+    /// Lazily built word/newline index for blocks with many fallback lookups.
+    index: Option<LazyIndex<'a>>,
 }
 
-impl Flatten<'_, '_> {
-    fn run(&mut self, path: &[String], entries: Vec<FmEntry>) {
+impl<'a> Locator<'a> {
+    fn toml_header(&mut self, path: &[String]) -> Option<Range<usize>> {
+        let headers = self
+            .toml_headers
+            .get_or_insert_with(|| build_toml_headers(self.src, &self.inner));
+        headers.get(path).cloned()
+    }
+
+    fn find_key(&mut self, within: Range<usize>, key: &str) -> Option<(usize, usize)> {
+        if key.is_empty() {
+            return None;
+        }
+        self.find_key_calls += 1;
+        if self.find_key_calls >= INDEX_THRESHOLD && self.index.is_none() {
+            self.index = Some(LazyIndex::build(self.src, &self.inner));
+        }
+        if let Some(idx) = &self.index
+            && !key.chars().any(is_key_delim)
+        {
+            return idx.find_key(self.src, within, key);
+        }
+        find_key(self.src, within, key)
+    }
+
+    fn entry_end(&self, at: usize, limit: usize) -> usize {
+        if let Some(idx) = &self.index {
+            idx.entry_end(self.src, at, limit)
+        } else {
+            entry_end(self.src, at, limit)
+        }
+    }
+}
+
+/// Flattens parsed entries into `a.b` keys with byte ranges in the
+/// document.
+struct Flatten<'a, 'o> {
+    loc: Locator<'a>,
+    out: &'o mut Vec<Entry>,
+    /// Current key path stack.
+    path: Vec<String>,
+    /// Lazily computed `within` span for each prefix `path[..d]`.
+    /// `spans[0]` is `Some(Some(inner))`.
+    spans: Vec<Option<Option<Range<usize>>>>,
+}
+
+impl<'a, 'o> Flatten<'a, 'o> {
+    fn new(src: &'a str, inner: Range<usize>, kind: FmKind, out: &'o mut Vec<Entry>) -> Self {
+        let root_span = inner.clone();
+        Self {
+            loc: Locator {
+                src,
+                inner,
+                kind,
+                toml_headers: None,
+                find_key_calls: 0,
+                index: None,
+            },
+            out,
+            path: Vec::new(),
+            spans: vec![Some(Some(root_span))],
+        }
+    }
+
+    fn run(&mut self, entries: Vec<FmEntry>) {
         for e in entries {
-            let mut path = path.to_vec();
-            path.push(e.key);
-            let scanned = self.inner.start + e.src.start..self.inner.start + e.src.end;
+            self.path.push(e.key);
+            let scanned = self.loc.inner.start + e.src.start..self.loc.inner.start + e.src.end;
             let value = match e.value {
                 _ if e.broken => Value::Null,
                 FmValue::Map(children) if !children.is_empty() => {
-                    self.run(&path, children);
+                    self.spans.push(None);
+                    self.run(children);
+                    self.spans.pop();
+                    self.path.pop();
                     continue;
                 }
                 FmValue::Map(_) => Value::Null,
                 FmValue::List(items) => Value::List(items),
-                FmValue::Scalar(s) if self.kind == FmKind::Toml && s.is_empty() => Value::Str(s),
+                FmValue::Scalar(s) if self.loc.kind == FmKind::Toml && s.is_empty() => {
+                    Value::Str(s)
+                }
                 FmValue::Scalar(s) => scalar_value(&s),
             };
             // The scan located top-level entries and block-map children;
             // the parser's own entries (flow maps, TOML tables, dotted
             // keys) cover the whole block and are found by key path.
-            let (src, located) = if scanned != self.inner {
+            let (src, located) = if scanned != self.loc.inner {
                 (scanned, true)
             } else {
-                match locate_path(self.src, self.inner.clone(), &path, self.kind) {
+                match self.locate_leaf() {
                     Some(r) => (r, true),
                     None => (scanned, false),
                 }
             };
             self.out.push(Entry {
-                key: path.join("."),
+                key: self.path.join("."),
                 value,
                 src,
                 located,
             });
+            self.path.pop();
         }
     }
+
+    /// Lazily resolve the search span for `self.path[..depth]`.
+    /// For TOML, a `[k1.….kj]` header at `depth` narrows directly to its
+    /// section; otherwise we step `path[depth - 1]` inside the parent's span.
+    fn resolve_span(&mut self, depth: usize) -> Option<Range<usize>> {
+        if let Some(cached) = &self.spans[depth] {
+            return cached.clone();
+        }
+        let resolved = if self.loc.kind == FmKind::Toml
+            && let Some(section) = self.loc.toml_header(&self.path[..depth])
+        {
+            Some(section)
+        } else if let Some(parent) = self.resolve_span(depth - 1) {
+            let key = &self.path[depth - 1];
+            self.loc.find_key(parent.clone(), key).map(|(ks, ke)| {
+                let end = self.loc.entry_end(ks, parent.end);
+                ke..end
+            })
+        } else {
+            None
+        };
+        self.spans[depth] = Some(resolved.clone());
+        resolved
+    }
+
+    fn locate_leaf(&mut self) -> Option<Range<usize>> {
+        let depth = self.path.len() - 1;
+        let parent = self.resolve_span(depth)?;
+        let key = &self.path[depth];
+        let (ks, _) = self.loc.find_key(parent.clone(), key)?;
+        let end = self.loc.entry_end(ks, parent.end);
+        Some(ks..end)
+    }
 }
 
-/// The bytes of the entry at key `path` inside `within`: from the start of
-/// its last key to the end of that key's line plus any more indented
-/// lines after it. Each key is searched for after the previous one, inside
-/// the previous one's span; a TOML `[a.b]` header narrows to its section.
-fn locate_path(
-    src: &str,
-    within: Range<usize>,
-    path: &[String],
-    kind: FmKind,
-) -> Option<Range<usize>> {
-    let mut span = within;
-    let mut rest = path;
-    if kind == FmKind::Toml
-        && let Some((section, used)) = toml_section(src, span.clone(), path)
-    {
-        span = section;
-        rest = &path[used..];
-    }
-    let mut entry = None;
-    for key in rest {
-        let (key_start, key_end) = find_key(src, span.clone(), key)?;
-        let end = entry_end(src, key_start, span.end);
-        entry = Some(key_start..end);
-        span = key_end..end;
-    }
-    entry
-}
-
-/// The section of the longest `[k1.….kj]` header (j < path length) in
-/// `within`, from the line after it to the next header, and `j`.
 /// Split a TOML dotted key (`a."b.c".d`) on dots outside quotes; quotes are
 /// removed from each part.
 fn toml_key_path(h: &str) -> Vec<String> {
@@ -742,27 +914,64 @@ fn toml_key_path(h: &str) -> Vec<String> {
     parts
 }
 
-fn toml_section(src: &str, within: Range<usize>, path: &[String]) -> Option<(Range<usize>, usize)> {
-    let ls = lines(&src[within.clone()]);
-    let header = |l: &str| {
-        let t = l.trim();
-        (t.starts_with('[') && !t.starts_with("[["))
-            .then(|| t.trim_start_matches('[').split(']').next().unwrap_or(""))
-            .map(toml_key_path)
+/// Precompute all TOML `[k1.….kj]` section headers in `inner` in one pass.
+/// First occurrence of a header path wins; `[[array_of_tables]]` is not a
+/// header, and any line whose first non-whitespace char is `[` ends an open
+/// section.
+fn build_toml_headers(src: &str, inner: &Range<usize>) -> HashMap<Vec<String>, Range<usize>> {
+    let mut headers: HashMap<Vec<String>, Range<usize>> = HashMap::new();
+    let mut open: Option<(Vec<String>, Option<usize>)> = None;
+
+    for (rel_at, l) in iter_lines(&src[inner.clone()]) {
+        let abs_at = inner.start + rel_at;
+        let trimmed_start = l.trim_start();
+
+        if let Some((_, ref mut start)) = open
+            && start.is_none()
+        {
+            *start = Some(abs_at);
+        }
+
+        if trimmed_start.starts_with('[') {
+            if let Some((key, start)) = open.take() {
+                let s = start.unwrap_or(inner.end);
+                headers.entry(key).or_insert(s..abs_at.max(s));
+            }
+            let t = trimmed_start.trim_end();
+            if !t.starts_with("[[") {
+                let key = toml_key_path(t.trim_start_matches('[').split(']').next().unwrap_or(""));
+                open = Some((key, None));
+            }
+        }
+    }
+
+    if let Some((key, start)) = open {
+        let s = start.unwrap_or(inner.end);
+        headers.entry(key).or_insert(s..inner.end.max(s));
+    }
+
+    headers
+}
+
+/// Check whether `hay[i..i + key_len]` is written as a key: after a line
+/// start, whitespace, `{`, `,` or `.`, optionally quoted, and followed by
+/// `:`, `=` or `.`. Returns relative `(start, end)` (quote included).
+fn check_key_at(hay: &str, i: usize, key_len: usize) -> Option<(usize, usize)> {
+    let before = hay[..i].chars().next_back();
+    let quote = before.filter(|c| matches!(c, '"' | '\''));
+    let (start, before) = match quote {
+        Some(_) => (i - 1, hay[..i - 1].chars().next_back()),
+        None => (i, before),
     };
-    (1..path.len()).rev().find_map(|j| {
-        let i = ls
-            .iter()
-            .position(|(_, l)| header(l).as_deref() == Some(&path[..j]))?;
-        let start = within.start
-            + ls.get(i + 1)
-                .map_or(within.end - within.start, |(at, _)| *at);
-        let end = ls[i + 1..]
-            .iter()
-            .find(|(_, l)| l.trim_start().starts_with('['))
-            .map_or(within.end, |(at, _)| within.start + at);
-        Some((start..end.max(start), j))
-    })
+    let mut after = &hay[i + key_len..];
+    if let Some(q) = quote {
+        after = after.strip_prefix(q)?;
+    }
+    let lead = before.is_none_or(|c| c.is_whitespace() || matches!(c, '{' | ',' | '.'));
+    let sep = after
+        .trim_start_matches([' ', '\t'])
+        .starts_with([':', '=', '.']);
+    (lead && sep).then(|| (start, hay.len() - after.len()))
 }
 
 /// The first `key` in `within` written as a key: after a line start,
@@ -774,25 +983,7 @@ fn find_key(src: &str, within: Range<usize>, key: &str) -> Option<(usize, usize)
         return None;
     }
     for (i, _) in hay.match_indices(key) {
-        let before = hay[..i].chars().next_back();
-        let quote = before.filter(|c| matches!(c, '"' | '\''));
-        let (start, before) = match quote {
-            Some(_) => (i - 1, hay[..i - 1].chars().next_back()),
-            None => (i, before),
-        };
-        let mut after = &hay[i + key.len()..];
-        if let Some(q) = quote {
-            match after.strip_prefix(q) {
-                Some(a) => after = a,
-                None => continue,
-            }
-        }
-        let lead = before.is_none_or(|c| c.is_whitespace() || matches!(c, '{' | ',' | '.'));
-        let sep = after
-            .trim_start_matches([' ', '\t'])
-            .starts_with([':', '=', '.']);
-        if lead && sep {
-            let end = hay.len() - after.len();
+        if let Some((start, end)) = check_key_at(hay, i, key.len()) {
             return Some((within.start + start, within.start + end));
         }
     }
