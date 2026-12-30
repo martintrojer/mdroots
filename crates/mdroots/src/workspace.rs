@@ -1105,31 +1105,50 @@ impl Workspace {
         Ok(store
             .links(&rel)
             .into_iter()
-            .map(|(l, r)| {
-                let target = match r.status {
-                    LinkStatus::Resolved | LinkStatus::Ambiguous | LinkStatus::Unindexed => {
-                        r.targets.first().map(|t| self.abs(t))
-                    }
-                    _ => None,
-                };
-                let anchor = l
-                    .target()
-                    .raw()
-                    .split_once('#')
-                    .map(|(_, a)| a.to_owned())
-                    .filter(|a| !a.is_empty());
-                DocLink {
-                    line: l.target().line(),
-                    range: l.range,
-                    text_range: l.text_range,
-                    kind: l.kind,
-                    context: l.context,
-                    target,
-                    anchor,
-                    status: r.status,
-                }
-            })
+            .map(|(l, r)| self.doc_link(l, r))
             .collect())
+    }
+
+    /// The first link of the note in source order whose byte range contains
+    /// `offset`, resolved without the Partial step (matching
+    /// [`document_links`](Self::document_links)). `None` when no link covers
+    /// `offset` or the path is not indexed.
+    pub fn link_at(&self, path: &Path, offset: usize) -> Result<Option<DocLink>, Error> {
+        let rel = self.rel(path)?;
+        let store = self.store();
+        let Some(doc) = store.document(&rel) else {
+            return Ok(None);
+        };
+        let Some(l) = doc.links().find(|l| l.range.contains(&offset)) else {
+            return Ok(None);
+        };
+        let r = store.resolve_link(&rel, l, false);
+        Ok(Some(self.doc_link(l.clone(), r)))
+    }
+
+    fn doc_link(&self, l: Link, r: mdroots_resolve::ladder::Resolution) -> DocLink {
+        let target = match r.status {
+            LinkStatus::Resolved | LinkStatus::Ambiguous | LinkStatus::Unindexed => {
+                r.targets.first().map(|t| self.abs(t))
+            }
+            _ => None,
+        };
+        let anchor = l
+            .target()
+            .raw()
+            .split_once('#')
+            .map(|(_, a)| a.to_owned())
+            .filter(|a| !a.is_empty());
+        DocLink {
+            line: l.target().line(),
+            range: l.range,
+            text_range: l.text_range,
+            kind: l.kind,
+            context: l.context,
+            target,
+            anchor,
+            status: r.status,
+        }
     }
 
     /// Links to the note from indexed notes, sorted by source path,

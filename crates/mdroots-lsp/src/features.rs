@@ -194,10 +194,7 @@ pub(crate) fn references(c: &Ctx, pos: Position) -> Result<Vec<Location>, Fail> 
             .filter_map(|n| location(&n.path, at_line(0)))
             .collect());
     }
-    let on_link =
-        c.ws.document_links(&c.path)?
-            .iter()
-            .any(|l| l.range.contains(&off));
+    let on_link = c.ws.link_at(&c.path, off)?.is_some();
     let note = match c.ws.goto(&c.path, off)? {
         Some(g) => g.targets[0].clone(),
         // A link without a target (broken, external) has no references.
@@ -360,15 +357,15 @@ pub(crate) fn code_lenses(c: &Ctx) -> Result<Vec<CodeLens>, Fail> {
         }),
         data: None,
     };
+    let (n, anchors) = c.ws.backlink_counts(&c.path)?;
     let mut out = Vec::new();
-    let n = backlinks(c)?.len();
     if n > 0 {
         let line = title.map_or(0, |i| c.line(hs[i].range.start));
         let pos = Position { line, character: 0 };
         let t = count(n, "backlink", "backlinks");
         out.push(lens(line, t, "mdroots.backlinks", serde_json::json!(pos)));
     }
-    for (i, n) in c.ws.anchor_backlinks(&c.path)? {
+    for (i, n) in anchors {
         let Some(h) = hs.get(i).filter(|_| Some(i) != title) else {
             continue;
         };
@@ -400,11 +397,7 @@ pub(crate) fn hover(c: &Ctx, pos: Position) -> Result<Option<Hover>, Fail> {
             range: Some(c.range(range)),
         }));
     }
-    let Some(link) =
-        c.ws.document_links(&c.path)?
-            .into_iter()
-            .find(|l| l.range.contains(&off))
-    else {
+    let Some(link) = c.ws.link_at(&c.path, off)? else {
         return Ok(None);
     };
     let value = match c.ws.goto(&c.path, off)? {
@@ -725,11 +718,7 @@ fn file_stem(p: &Path) -> String {
 /// another (or this) indexed note, or this note's first level-1 heading.
 fn rename_target(c: &Ctx, pos: Position) -> Result<Option<(PathBuf, Range<usize>)>, Fail> {
     let off = c.offset(pos);
-    if let Some(link) =
-        c.ws.document_links(&c.path)?
-            .into_iter()
-            .find(|l| l.range.contains(&off))
-    {
+    if let Some(link) = c.ws.link_at(&c.path, off)? {
         let Some(g) = c.ws.goto(&c.path, off)? else {
             return Ok(None);
         };
