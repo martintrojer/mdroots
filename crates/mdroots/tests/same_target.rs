@@ -197,13 +197,24 @@ fn link_titles_names_only_bare_wiki_links_whose_title_differs() {
 
 #[test]
 fn link_titles_respects_the_range() {
-    let end = TITLES.find("[[alpha]]").unwrap();
+    let start = TITLES.find("[[alpha]]").unwrap();
+    let end = start + "[[alpha]]".len();
     // Before the link, ending where it starts: no overlap.
-    assert!(link_titles(0..end).is_empty());
-    // One byte inside it.
-    assert_eq!(link_titles(end + 3..end + 4).len(), 1);
+    assert!(link_titles(0..start).is_empty());
+    // Empty range at boundaries: no overlap; strictly inside: overlaps.
+    assert!(link_titles(start..start).is_empty());
+    assert_eq!(link_titles(start + 3..start + 3).len(), 1);
+    assert!(link_titles(end..end).is_empty());
+    // Overlapping the first or last byte of the link.
+    assert_eq!(link_titles(start - 1..start + 1).len(), 1);
+    assert_eq!(link_titles(start + 3..start + 4).len(), 1);
+    assert_eq!(link_titles(end - 1..end + 1).len(), 1);
     // Starting where it ends: no overlap.
-    assert!(link_titles(end + "[[alpha]]".len()..TITLES.len()).is_empty());
+    assert!(link_titles(end..TITLES.len()).is_empty());
+    // Anchor-only link `[[#Titles]]` is excluded even when selected directly.
+    let heading_start = TITLES.find("[[#Titles]]").unwrap();
+    let heading_end = heading_start + "[[#Titles]]".len();
+    assert!(link_titles(heading_start..heading_end).is_empty());
 }
 
 #[test]

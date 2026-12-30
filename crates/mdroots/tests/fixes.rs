@@ -814,3 +814,70 @@ fn no_link_selection_over_a_link_two_lines_or_no_match() {
     let w = ws(&[("/v/a.org", o), ("/v/b.org", "#+title: Bee note\n")]);
     assert!(fixes(&w, "/v/a.org", at(o, "Bee")).is_empty());
 }
+
+#[test]
+fn lazy_root_uses_lazy_policy_for_link_fixes() {
+    let a = "[[nowhere]] and [gone](gone.md)\n";
+    let mut fs = MemFs::new();
+    let mut probe = FakeProbe::new().home("/h");
+    for (path, text) in [("/v/.mdroots", ""), ("/v/a.md", a)] {
+        fs = fs.with_file(path, text);
+        probe = probe.file(path, text);
+    }
+    let opts = Options::default()
+        .fs(Arc::new(fs))
+        .probe(Arc::new(probe))
+        .enumerator(Arc::new(NoEnumerator));
+    let w = Workspace::open_single(Path::new("/v/a.md"), opts).unwrap();
+    assert_eq!(w.freshness(), mdroots::Freshness::Lazy);
+    // Bare wiki link is NotInWorkingSet on a lazy root: no quick fix.
+    assert!(quick(&w, "/v/a.md", at(a, "[[nowhere]]")).is_empty());
+    // Path link is stat-checkable: BrokenLink with Create note.
+    let f = quick(&w, "/v/a.md", at(a, "[gone](gone.md)"));
+    assert_eq!(titles(&f), ["Create note gone.md"]);
+    assert_eq!(code(&f[0]), DiagCode::BrokenLink);
+}
+
+#[test]
+fn non_empty_selection_touching_link_boundary_does_not_select_link() {
+    let a = "Bee [[miss]] end\n";
+    let w = ws(&[("/v/a.md", a), BEE]);
+    let link = at(a, "[[miss]]");
+    // Empty cursor at either boundary selects the link.
+    assert!(!quick(&w, "/v/a.md", link.start..link.start).is_empty());
+    assert!(!quick(&w, "/v/a.md", link.end..link.end).is_empty());
+    // Non-empty range ending at link.start or starting at link.end does NOT overlap the link.
+    assert!(quick(&w, "/v/a.md", 0..link.start).is_empty());
+    assert!(quick(&w, "/v/a.md", link.end..a.len()).is_empty());
+    // Non-empty range overlapping by one byte selects the link.
+    assert!(!quick(&w, "/v/a.md", link.start - 1..link.start + 1).is_empty());
+    assert!(!quick(&w, "/v/a.md", link.end - 1..link.end + 1).is_empty());
+    // Link selection still runs when no link overlaps the selection.
+    let f = fixes(&w, "/v/a.md", at(a, "Bee"));
+    assert_eq!(titles(&f), ["Link to Bee note"]);
+    assert_eq!(f[0].kind, FixKind::LinkSelection);
+}
+
+#[test]
+fn reference_heavy_note_fixes_prose_usage_and_definition() {
+    let mut a = String::from("Bee prose\n\n");
+    for i in 0..200 {
+        a.push_str(&format!("[ref {i}][r{i}]\n"));
+    }
+    a.push('\n');
+    for i in 0..200 {
+        a.push_str(&format!("[r{i}]: missing-{i}.md\n"));
+    }
+    let w = ws(&[("/v/a.md", &a), BEE]);
+    // Prose cursor: no link overlaps, no fixes.
+    assert!(fixes(&w, "/v/a.md", 0..0).is_empty());
+    // Prose selection: link_selection still runs with no overlapping link.
+    let sel = fixes(&w, "/v/a.md", at(&a, "Bee"));
+    assert_eq!(titles(&sel), ["Link to Bee note"]);
+    // Reference usage: excluded from fixes.
+    assert!(fixes(&w, "/v/a.md", at(&a, "[ref 42][r42]")).is_empty());
+    // Reference definition: gets broken-link quick fix.
+    let def = quick(&w, "/v/a.md", at(&a, "[r42]: missing-42.md"));
+    assert_eq!(titles(&def), ["Create note missing-42.md"]);
+    assert_eq!(code(&def[0]), DiagCode::BrokenLink);
+}

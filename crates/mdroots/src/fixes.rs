@@ -91,16 +91,13 @@ impl Workspace {
         let Some(doc) = store.document(&rel) else {
             return Ok(Vec::new());
         };
-        let diags = store
-            .policy(self.freshness() == Freshness::Lazy)
-            .diagnostics(&store, &rel);
         let mut links: Vec<Link> = doc
             .links()
-            .filter(|l| counts(l) && !is_reference_usage(doc, l))
             .filter(|l| match range.is_empty() {
                 true => l.range.start <= range.start && range.start <= l.range.end,
                 false => l.range.start < range.end && range.start < l.range.end,
             })
+            .filter(|l| counts(l) && !is_reference_usage(doc, l))
             .cloned()
             .collect();
         links.sort_by_key(|l| (l.range.start, l.range.end));
@@ -112,12 +109,22 @@ impl Workspace {
             root: self.root().path,
         };
         let mut out = Vec::new();
-        for link in &links {
-            cancel.check()?;
-            for d in diags.iter().filter(|d| d.range == link.range) {
-                out.extend(ctx.for_diagnostic(link, d));
+        if !links.is_empty() {
+            let policy = store.policy(self.freshness() == Freshness::Lazy);
+            let mut diags = Vec::new();
+            for link in &links {
+                cancel.check()?;
+                if let Some(d) = policy.diagnostic_for_link(&store, &rel, link) {
+                    diags.push(d);
+                }
             }
-            out.extend(ctx.convert(link));
+            for link in &links {
+                cancel.check()?;
+                for d in diags.iter().filter(|d| d.range == link.range) {
+                    out.extend(ctx.for_diagnostic(link, d));
+                }
+                out.extend(ctx.convert(link));
+            }
         }
         if !range.is_empty() {
             out.extend(ctx.link_selection(range));

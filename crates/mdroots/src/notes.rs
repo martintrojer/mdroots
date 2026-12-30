@@ -241,29 +241,38 @@ impl Workspace {
     ) -> Result<Vec<(usize, String)>, Error> {
         let rel = self.rel(path)?;
         let store = self.store();
+        let Some(doc) = store.document(&rel) else {
+            return Ok(Vec::new());
+        };
         let mut out = Vec::new();
-        for (l, r) in store.links(&rel) {
-            if l.kind != LinkKind::Wiki
-                || !counts(&l)
-                || r.status != LinkStatus::Resolved
-                || l.range.start >= range.end
+        for l in doc.links() {
+            if l.range.start >= range.end
                 || l.range.end <= range.start
+                || l.kind != LinkKind::Wiki
+                || !counts(l)
                 || l.label().is_some()
             {
                 continue;
             }
             let written = l.target().path();
+            if written.contains('/') {
+                continue;
+            }
             let stem = strip_note_extension(written);
-            if stem.is_empty() || written.contains('/') {
+            if stem.is_empty() {
+                continue;
+            }
+            let r = store.resolve_link(&rel, l, false);
+            if r.status != LinkStatus::Resolved {
                 continue;
             }
             let [target] = r.targets.as_slice() else {
                 continue;
             };
-            let Some(doc) = store.document(target) else {
+            let Some(target_doc) = store.document(target) else {
                 continue;
             };
-            let t = title(target, doc);
+            let t = title(target, target_doc);
             if t.to_lowercase() != stem.to_lowercase() {
                 out.push((l.range.end, t));
             }
