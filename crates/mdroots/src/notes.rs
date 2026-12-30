@@ -1,7 +1,9 @@
 //! Read-only note queries for editors: outline, fuzzy note search, preview
 //! and current text.
 
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +12,8 @@ use mdroots_core::{Error, ErrorKind, MemStore};
 use mdroots_resolve::ladder::LinkStatus;
 use mdroots_syntax::{Document, Heading, Link, LinkKind, Value};
 
-use crate::workspace::{Backlink, NoteSummary, Workspace, title};
+use crate::links::{markdown_destination, needs_md_encoding, wiki_target};
+use crate::workspace::{Backlink, NoteSummary, Workspace, title, title_str};
 
 /// What a hover or picker shows for a note.
 #[non_exhaustive]
@@ -42,45 +45,163 @@ impl Workspace {
     /// prefix, a substring, and a subsequence with fewer gaps; ties by path.
     /// An empty query lists every note by path. At most `limit` results.
     pub fn search_notes(&self, query: &str, limit: usize) -> Vec<NoteSummary> {
-        let notes = self.notes();
-        if query.chars().flat_map(char::to_lowercase).next().is_none() {
-            return notes.into_iter().take(limit).collect();
+        if limit == 0 {
+            return Vec::new();
         }
-        let ranked = self.search_scored(&self.store(), query);
-        let mut by_path: HashMap<_, _> = notes.into_iter().map(|n| (n.path.clone(), n)).collect();
-        ranked
+        let store = self.store();
+        select_notes(&store, query, limit)
             .into_iter()
-            .filter_map(|(rel, _)| by_path.remove(&self.abs(&rel)))
-            .take(limit)
+            .map(|(rel, doc)| self.note_summary(rel, doc))
             .collect()
     }
 
-    /// The ranking behind [`search_notes`](Self::search_notes) over one
-    /// read of the store: root-relative paths with their score (lower is
-    /// better: 0 exact, 1 prefix, 2 substring, 3 subsequence; then gaps),
-    /// best first, ties by path. Empty for an empty query.
-    pub(crate) fn search_scored(
-        &self,
-        store: &MemStore,
-        query: &str,
-    ) -> Vec<(String, (u8, usize))> {
-        let q: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-        if q.is_empty() {
+    /// Lightweight version of [`search_notes`](Self::search_notes) returning
+    /// only `(path, title)` without statting files or collecting tags.
+    pub fn search_note_titles(&self, query: &str, limit: usize) -> Vec<(PathBuf, String)> {
+        if limit == 0 {
             return Vec::new();
         }
-        let mut scored: Vec<((u8, usize), PathBuf, String)> = store
-            .files()
-            .filter_map(|rel| {
+        let store = self.store();
+        select_notes(&store, query, limit)
+            .into_iter()
+            .map(|(rel, doc)| (self.abs(rel), title(rel, doc)))
+            .collect()
+    }
+
+    /// Like [`search_note_titles`](Self::search_note_titles), also computing
+    /// each winner's [`wiki_target`](Self::wiki_target) from `from` under a
+    /// single read of the store without statting files.
+    pub fn search_wiki_targets(
+        &self,
+        from: &Path,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(PathBuf, String, String)>, Error> {
+        let from_rel = self.rel(from)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let store = self.store();
+        Ok(select_notes(&store, query, limit)
+            .into_iter()
+            .map(|(rel, doc)| {
+                let target = wiki_target(&store, &from_rel, rel, true);
+                (self.abs(rel), title(rel, doc), target)
+            })
+            .collect())
+    }
+
+    /// Relative paths from `from`'s directory to other indexed notes whose
+    /// relative path or [`markdown_destination`] contains `query`
+    /// (case-insensitively), in path order, capped at `limit`, without
+    /// statting files. Returns `(matches, has_more)` where each entry is
+    /// `(relative_path, title)` and `has_more` is `true` when more than
+    /// `limit` notes matched.
+    pub fn complete_relative_paths(
+        &self,
+        from: &Path,
+        query: &str,
+        limit: usize,
+    ) -> Result<(Vec<(String, String)>, bool), Error> {
+        let from_rel = self.rel(from)?;
+        let from_parts: Vec<&str> = match from_rel.rsplit_once('/') {
+            Some((dir, _)) => dir.split('/').collect(),
+            None => Vec::new(),
+        };
+        let store = self.store();
+        let cap = limit.min(store.len());
+        let mut heap: BinaryHeap<PathOrd<'_>> = BinaryHeap::with_capacity(cap);
+        let has_more = if query.is_empty() {
+            let total = store.len() - usize::from(store.document(&from_rel).is_some());
+            if limit > 0 {
+                for rel in store.files() {
+                    if rel == from_rel {
+                        continue;
+                    }
+                    if heap.len() < limit {
+                        heap.push(PathOrd(rel));
+                    } else {
+                        let max_rel = heap.peek().expect("limit > 0 and heap is full").0;
+                        if past_path_bound(max_rel, rel) {
+                            break;
+                        }
+                        if Path::new(rel) < Path::new(max_rel) {
+                            heap.pop();
+                            heap.push(PathOrd(rel));
+                        }
+                    }
+                }
+            }
+            total > limit
+        } else {
+            let q_lower = query.to_lowercase();
+            let q_ascii = q_lower.is_ascii().then_some(q_lower.as_bytes());
+            let mut match_count = 0usize;
+            for rel in store.files() {
+                if rel == from_rel {
+                    continue;
+                }
+                if limit > 0
+                    && match_count > limit
+                    && let Some(max_rel) = heap.peek().map(|p| p.0)
+                {
+                    if past_path_bound(max_rel, rel) {
+                        break;
+                    }
+                    if Path::new(rel) >= Path::new(max_rel) {
+                        continue;
+                    }
+                }
+                let p: Cow<'_, str> = match from_parts.is_empty() {
+                    true => Cow::Borrowed(rel),
+                    false => Cow::Owned(rel_from(&from_parts, rel)),
+                };
+                let matched = contains_ci(&p, &q_lower, q_ascii)
+                    || (needs_md_encoding(&p)
+                        && contains_ci(&markdown_destination(&p), &q_lower, q_ascii));
+                if !matched {
+                    continue;
+                }
+                match_count += 1;
+                if limit == 0 {
+                    break;
+                }
+                if heap.len() < limit {
+                    heap.push(PathOrd(rel));
+                } else if Path::new(rel) < Path::new(heap.peek().expect("heap is full").0) {
+                    heap.pop();
+                    heap.push(PathOrd(rel));
+                }
+            }
+            match_count > limit
+        };
+
+        let out = heap
+            .into_sorted_vec()
+            .into_iter()
+            .filter_map(|PathOrd(rel)| {
                 let doc = store.document(rel)?;
-                let score = candidates(rel, doc, &title(rel, doc))
-                    .iter()
-                    .filter_map(|c| score(&q, c))
-                    .min()?;
-                Some((score, self.abs(rel), rel.to_owned()))
+                Some((rel_from(&from_parts, rel), title(rel, doc)))
             })
             .collect();
-        scored.sort_by(|(a, x, _), (b, y, _)| a.cmp(b).then_with(|| x.cmp(y)));
-        scored.into_iter().map(|(s, _, rel)| (rel, s)).collect()
+        Ok((out, has_more))
+    }
+
+    /// Top `limit` matches behind [`search_notes`](Self::search_notes) over
+    /// one read of the store: root-relative paths with their score (lower is
+    /// better: 0 exact, 1 prefix, 2 substring, 3 subsequence; then gaps),
+    /// best first, ties by `Path` order. Empty for an empty query or
+    /// `limit == 0`.
+    pub(crate) fn search_scored_top<'a>(
+        &self,
+        store: &'a MemStore,
+        query: &str,
+        limit: usize,
+    ) -> Vec<(&'a str, (u8, usize))> {
+        search_scored_top(store, query, limit)
+            .into_iter()
+            .map(|(rel, _, s)| (rel, s))
+            .collect()
     }
 
     /// Title, frontmatter and the first `max_lines` lines of the note's
@@ -333,23 +454,246 @@ fn display(v: &Value) -> String {
     }
 }
 
-/// The names a note is searched by: title, file stem and aliases.
-fn candidates(rel: &str, doc: &Document, title: &str) -> Vec<String> {
-    let stem = Path::new(rel)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut v = vec![title.to_owned(), stem];
-    if let Some(f) = doc.frontmatter() {
-        v.extend(f.aliases().into_iter().map(str::to_owned));
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct PathOrd<'a>(&'a str);
+
+impl Ord for PathOrd<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        Path::new(self.0).cmp(Path::new(other.0))
     }
-    v
 }
 
-/// Lower is better (shared with fixes): (0 exact | 1 prefix | 2 substring | 3 subsequence,
-/// gaps). `None` when `q` (lowercase) is not a subsequence of `name`.
-pub(crate) fn score(q: &[char], name: &str) -> Option<(u8, usize)> {
-    let n: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+impl PartialOrd for PathOrd<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Whether `rel` (and every later key in `&str` order) is guaranteed to be
+/// strictly greater than `max_rel` in `Path` order.
+fn past_path_bound(max_rel: &str, rel: &str) -> bool {
+    if rel <= max_rel {
+        return false;
+    }
+    let k = max_rel
+        .bytes()
+        .position(|b| b < b'/')
+        .unwrap_or(max_rel.len());
+    !rel.starts_with(&max_rel[..k])
+}
+
+struct ScoredItem<'a> {
+    score: (u8, usize),
+    rel: &'a str,
+    doc: &'a Document,
+}
+
+impl PartialEq for ScoredItem<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.score == other.score && self.rel == other.rel
+    }
+}
+
+impl Eq for ScoredItem<'_> {}
+
+impl Ord for ScoredItem<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .cmp(&other.score)
+            .then_with(|| Path::new(self.rel).cmp(Path::new(other.rel)))
+    }
+}
+
+impl PartialOrd for ScoredItem<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Top `limit` notes matching `query` (or in `Path` order when `query` is
+/// empty), without statting files or allocating `PathBuf`/`String`.
+fn select_notes<'a>(
+    store: &'a MemStore,
+    query: &str,
+    limit: usize,
+) -> Vec<(&'a str, &'a Document)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    if query.is_empty() {
+        let cap = limit.min(store.len());
+        let mut heap: BinaryHeap<PathOrd<'a>> = BinaryHeap::with_capacity(cap);
+        for rel in store.files() {
+            if heap.len() < limit {
+                heap.push(PathOrd(rel));
+            } else {
+                let max_rel = heap.peek().expect("limit > 0 and heap is full").0;
+                if past_path_bound(max_rel, rel) {
+                    break;
+                }
+                if Path::new(rel) < Path::new(max_rel) {
+                    heap.pop();
+                    heap.push(PathOrd(rel));
+                }
+            }
+        }
+        return heap
+            .into_sorted_vec()
+            .into_iter()
+            .filter_map(|PathOrd(rel)| Some((rel, store.document(rel)?)))
+            .collect();
+    }
+    search_scored_top(store, query, limit)
+        .into_iter()
+        .map(|(rel, doc, _)| (rel, doc))
+        .collect()
+}
+
+fn search_scored_top<'a>(
+    store: &'a MemStore,
+    query: &str,
+    limit: usize,
+) -> Vec<(&'a str, &'a Document, (u8, usize))> {
+    if query.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let q = Query::new(query);
+    if q.chars.is_empty() {
+        return Vec::new();
+    }
+    let cap = limit.min(store.len());
+    let mut heap: BinaryHeap<ScoredItem<'a>> = BinaryHeap::with_capacity(cap);
+    let mut buf = Vec::new();
+    for (rel, doc) in store.documents() {
+        let Some(s) = best_score(rel, doc, &q, &mut buf) else {
+            continue;
+        };
+        let item = ScoredItem { score: s, rel, doc };
+        if heap.len() < limit {
+            heap.push(item);
+        } else if item < *heap.peek().expect("limit > 0 and heap is full") {
+            heap.pop();
+            heap.push(item);
+        }
+    }
+    heap.into_sorted_vec()
+        .into_iter()
+        .map(|i| (i.rel, i.doc, i.score))
+        .collect()
+}
+
+/// Precomputed lowercase query for [`best_score`]: ASCII bytes for the
+/// zero-allocation fast path, plus Unicode chars for non-ASCII inputs.
+struct Query {
+    ascii: Option<Vec<u8>>,
+    chars: Vec<char>,
+}
+
+impl Query {
+    fn new(query: &str) -> Self {
+        let ascii = query
+            .is_ascii()
+            .then(|| query.bytes().map(|b| b.to_ascii_lowercase()).collect());
+        let chars = query.chars().flat_map(char::to_lowercase).collect();
+        Query { ascii, chars }
+    }
+
+    fn score(&self, name: &str, buf: &mut Vec<char>) -> Option<(u8, usize)> {
+        if let Some(qb) = &self.ascii
+            && name.is_ascii()
+        {
+            return score_ascii(qb, name.as_bytes());
+        }
+        score_unicode(&self.chars, name, buf)
+    }
+}
+
+/// Best score of `rel`/`doc` across its title, file stem, and frontmatter
+/// aliases, without allocating candidate strings.
+fn best_score(rel: &str, doc: &Document, q: &Query, buf: &mut Vec<char>) -> Option<(u8, usize)> {
+    let t = title_str(rel, doc);
+    let mut best = q.score(t, buf);
+    if best == Some((0, 0)) {
+        return best;
+    }
+    let stem = Path::new(rel)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if stem != t
+        && let Some(s) = q.score(stem, buf)
+    {
+        best = Some(best.map_or(s, |b| b.min(s)));
+        if best == Some((0, 0)) {
+            return best;
+        }
+    }
+    if let Some(f) = doc.frontmatter() {
+        for alias in f.aliases() {
+            if let Some(s) = q.score(alias, buf) {
+                best = Some(best.map_or(s, |b| b.min(s)));
+                if best == Some((0, 0)) {
+                    return best;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Zero-allocation ASCII fast path for [`score`]. `qb` is lowercase ASCII
+/// and non-empty.
+fn score_ascii(qb: &[u8], nb: &[u8]) -> Option<(u8, usize)> {
+    if nb.len() < qb.len() {
+        return None;
+    }
+    if nb[..qb.len()]
+        .iter()
+        .zip(qb)
+        .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    {
+        return Some((u8::from(nb.len() != qb.len()), 0));
+    }
+    // Single greedy subsequence pass rejects non-matches immediately and
+    // detects contiguous substrings with no earlier match of `qb[0]`.
+    let mut gaps = 0usize;
+    let mut qi = 0usize;
+    let mut last: Option<usize> = None;
+    let mut first_hit = 0usize;
+    for (i, &b) in nb.iter().enumerate() {
+        if b.to_ascii_lowercase() == qb[qi] {
+            if qi == 0 {
+                first_hit = i;
+            }
+            if last.is_some_and(|l| i > l + 1) {
+                gaps += 1;
+            }
+            last = Some(i);
+            qi += 1;
+            if qi == qb.len() {
+                break;
+            }
+        }
+    }
+    if qi < qb.len() {
+        return None;
+    }
+    if gaps == 0 {
+        return Some((2, 0));
+    }
+    if nb[first_hit + 1..]
+        .windows(qb.len())
+        .any(|w| w.iter().zip(qb).all(|(a, b)| a.to_ascii_lowercase() == *b))
+    {
+        return Some((2, 0));
+    }
+    Some((3, gaps))
+}
+
+fn score_unicode(q: &[char], name: &str, buf: &mut Vec<char>) -> Option<(u8, usize)> {
+    buf.clear();
+    buf.extend(name.chars().flat_map(char::to_lowercase));
+    let n = buf.as_slice();
     if n == q {
         return Some((0, 0));
     }
@@ -376,9 +720,75 @@ pub(crate) fn score(q: &[char], name: &str) -> Option<(u8, usize)> {
     (qi == q.len()).then_some((3, gaps))
 }
 
+/// Lower is better (shared with fixes): (0 exact | 1 prefix | 2 substring | 3 subsequence,
+/// gaps). `None` when `q` (lowercase) is not a subsequence of `name`.
+pub(crate) fn score(q: &[char], name: &str) -> Option<(u8, usize)> {
+    let mut buf = Vec::new();
+    score_unicode(q, name, &mut buf)
+}
+
+/// Case-insensitive substring check (`q_lower` is already lowercase).
+fn contains_ci(haystack: &str, q_lower: &str, q_ascii: Option<&[u8]>) -> bool {
+    if let Some(qb) = q_ascii
+        && haystack.is_ascii()
+    {
+        if qb.is_empty() {
+            return true;
+        }
+        return haystack
+            .as_bytes()
+            .windows(qb.len())
+            .any(|w| w.iter().zip(qb).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    haystack.to_lowercase().contains(q_lower)
+}
+
+/// Relative path from a root-relative directory (`from_parts`, already
+/// split on `/`) to a clean root-relative file path `to_rel`.
+fn rel_from(from_parts: &[&str], to_rel: &str) -> String {
+    if from_parts.is_empty() {
+        return to_rel.to_owned();
+    }
+    let mut to_iter = to_rel.split('/');
+    let mut common = 0usize;
+    let mut first_diff = None;
+    for &fp in from_parts {
+        match to_iter.next() {
+            Some(tp) if tp == fp => common += 1,
+            other => {
+                first_diff = other;
+                break;
+            }
+        }
+    }
+    let up = from_parts.len() - common;
+    let mut out = String::with_capacity(up * 3 + to_rel.len());
+    for i in 0..up {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str("..");
+    }
+    let append = |out: &mut String, seg: &str| {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(seg);
+    };
+    if let Some(seg) = first_diff {
+        append(&mut out, seg);
+    }
+    for seg in to_iter {
+        append(&mut out, seg);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::score;
+    use std::path::Path;
+
+    use super::{Query, past_path_bound, score};
 
     fn s(q: &str, n: &str) -> Option<(u8, usize)> {
         score(&q.chars().collect::<Vec<_>>(), n)
@@ -392,5 +802,76 @@ mod tests {
         assert_eq!(s("ac", "abc"), Some((3, 1)));
         assert_eq!(s("ace", "abcde"), Some((3, 2)));
         assert_eq!(s("x", "abc"), None);
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_unicode_score() {
+        let queries = ["a", "ab", "abc", "note-005", "Note 12", "pln", "xyz"];
+        let names = [
+            "",
+            "a",
+            "A",
+            "ab",
+            "AB",
+            "abc",
+            "xab",
+            "a_ab",
+            "a_b_ab",
+            "a_b_c",
+            "note-005",
+            "note-0050",
+            "my-note-005",
+            "n-o-t-e-0-0-5",
+            "Note 12",
+            "Note 123",
+            "My Note 12",
+            "N_o_t_e_1_2",
+            "planning",
+            "p-l-a-n",
+            "Café",
+        ];
+        let mut buf = Vec::new();
+        for q in queries {
+            let query = Query::new(q);
+            let q_chars: Vec<char> = q.chars().flat_map(char::to_lowercase).collect();
+            for name in names {
+                assert_eq!(
+                    query.score(name, &mut buf),
+                    score(&q_chars, name),
+                    "q={q:?} name={name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn past_path_bound_never_skips_smaller_path() {
+        let mut paths = [
+            "a!b.md",
+            "a-b.md",
+            "a.md",
+            "a/b-c.md",
+            "a/b.md",
+            "a/b/c.md",
+            "a/c.md",
+            "a0.md",
+            "ab/c.md",
+            "b.md",
+            "dir00/note-00001.md",
+            "dir00/note-00050.md",
+            "dir00/note/x.md",
+            "dir01/note-00001.md",
+        ];
+        paths.sort();
+        for (i, &max_rel) in paths.iter().enumerate() {
+            for &rel in &paths[i + 1..] {
+                if past_path_bound(max_rel, rel) {
+                    assert!(
+                        Path::new(rel) > Path::new(max_rel),
+                        "bound tripped early: max_rel={max_rel:?} rel={rel:?}"
+                    );
+                }
+            }
+        }
     }
 }

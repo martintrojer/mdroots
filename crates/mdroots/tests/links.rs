@@ -405,3 +405,49 @@ fn link_text_rejects_anchors_that_break_the_link() {
         .is_ok()
     );
 }
+
+#[test]
+fn wiki_target_disambiguates_case_variant_stems_on_case_sensitive_root() {
+    let w = ws(&[
+        ("/v/.obsidian/app.json", "{}"),
+        ("/v/Note.md", "# Upper\n"),
+        ("/v/sub/note.md", "# Lower\n"),
+        ("/v/sub/ref.md", ""),
+    ]);
+    assert!(w.fs().case_sensitive(&p("/v")));
+    // On a case-sensitive root, `Note.md` and `sub/note.md` still share a
+    // stem case-insensitively, so `wiki_target` must disambiguate.
+    assert_eq!(
+        w.wiki_target(&p("/v/a.md"), &p("/v/sub/note.md")).unwrap(),
+        "sub/note"
+    );
+    assert_eq!(
+        w.wiki_target(&p("/v/sub/ref.md"), &p("/v/sub/note.md"))
+            .unwrap(),
+        "sub/note"
+    );
+    assert_eq!(
+        w.wiki_target(&p("/v/a.md"), &p("/v/Note.md")).unwrap(),
+        "Note"
+    );
+}
+
+#[test]
+fn wiki_target_supports_unindexed_targets() {
+    let w = ws(&[
+        ("/v/.obsidian/app.json", "{}"),
+        ("/v/sub/Note.md", "# Note\n"),
+    ]);
+    // Unindexed target with a unique stem uses its bare stem.
+    assert_eq!(
+        w.wiki_target(&p("/v/a.md"), &p("/v/new/unique.md"))
+            .unwrap(),
+        "unique"
+    );
+    // Unindexed target whose stem collides (case-insensitively) with an
+    // indexed note falls back to its root-relative path.
+    assert_eq!(
+        w.wiki_target(&p("/v/a.md"), &p("/v/new/note.md")).unwrap(),
+        "new/note"
+    );
+}

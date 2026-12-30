@@ -103,6 +103,77 @@ fn search_ranks_exact_prefix_substring_subsequence_and_aliases() {
 }
 
 #[test]
+fn search_and_completion_preserve_path_ordering() {
+    // In raw string order, `'-'` (0x2D) < `'/'` (0x2F), so `"a-b.md" < "a/b.md"`.
+    // `Path` order compares component-wise: `"a"` < `"a-b.md"`, so `a/b.md` MUST
+    // precede `a-b.md` before truncation.
+    let ws = open(
+        &[
+            ("/v/.mdroots", ""),
+            ("/v/a-b.md", "# Same\n"),
+            ("/v/a/b.md", "# Same\n"),
+            ("/v/a/c.md", "# Other\n"),
+            ("/v/z.md", "# Z\n"),
+        ],
+        "/v/z.md",
+    );
+    let paths = |q: &str, n: usize| -> Vec<PathBuf> {
+        ws.search_notes(q, n).into_iter().map(|s| s.path).collect()
+    };
+    assert_eq!(paths("", 2), ["/v/a/b.md", "/v/a/c.md"].map(p));
+    assert_eq!(
+        paths("", 10),
+        ["/v/a/b.md", "/v/a/c.md", "/v/a-b.md", "/v/z.md"].map(p)
+    );
+    // Tie-break on equal score ("Same") also follows Path order before truncation.
+    assert_eq!(paths("same", 1), [p("/v/a/b.md")]);
+    assert_eq!(paths("same", 2), ["/v/a/b.md", "/v/a-b.md"].map(p));
+    // Lightweight title and wiki-target queries preserve exact Path order.
+    let titles: Vec<PathBuf> = ws
+        .search_note_titles("", 2)
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(titles, ["/v/a/b.md", "/v/a/c.md"].map(p));
+    let wiki: Vec<PathBuf> = ws
+        .search_wiki_targets(&p("/v/z.md"), "", 2)
+        .unwrap()
+        .into_iter()
+        .map(|(p, _, _)| p)
+        .collect();
+    assert_eq!(wiki, ["/v/a/b.md", "/v/a/c.md"].map(p));
+    // Relative path completion preserves Path order and exact `has_more`.
+    let (rel_paths, has_more) = ws.complete_relative_paths(&p("/v/z.md"), "", 2).unwrap();
+    assert!(has_more);
+    assert_eq!(
+        rel_paths,
+        [
+            ("a/b.md".to_owned(), "Same".to_owned()),
+            ("a/c.md".to_owned(), "Other".to_owned()),
+        ]
+    );
+    let (rel_filtered, has_more) = ws.complete_relative_paths(&p("/v/z.md"), "a", 2).unwrap();
+    assert!(has_more);
+    assert_eq!(
+        rel_filtered,
+        [
+            ("a/b.md".to_owned(), "Same".to_owned()),
+            ("a/c.md".to_owned(), "Other".to_owned()),
+        ]
+    );
+    let (rel_all, has_more) = ws.complete_relative_paths(&p("/v/z.md"), "a", 3).unwrap();
+    assert!(!has_more);
+    assert_eq!(
+        rel_all,
+        [
+            ("a/b.md".to_owned(), "Same".to_owned()),
+            ("a/c.md".to_owned(), "Other".to_owned()),
+            ("a-b.md".to_owned(), "Same".to_owned()),
+        ]
+    );
+}
+
+#[test]
 fn preview_frontmatter_and_excerpt() {
     let ws = open(
         &[

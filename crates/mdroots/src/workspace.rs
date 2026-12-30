@@ -924,21 +924,25 @@ impl Workspace {
     fn notes_where(&self, keep: impl Fn(&Document) -> bool) -> Vec<NoteSummary> {
         let store = self.store();
         let mut v: Vec<NoteSummary> = store
-            .files()
-            .filter_map(|rel| {
-                let doc = store.document(rel).filter(|d| keep(d))?;
-                let path = self.abs(rel);
-                Some(NoteSummary {
-                    modified: self.modified(&path),
-                    created: fm_created(doc).or_else(|| self.inner.fs.created(&path)),
-                    title: title(rel, doc),
-                    tags: tag_names(doc),
-                    path,
-                })
-            })
+            .documents()
+            .filter(|(_, doc)| keep(doc))
+            .map(|(rel, doc)| self.note_summary(rel, doc))
             .collect();
         v.sort_by(|a, b| a.path.cmp(&b.path));
         v
+    }
+
+    /// Build a full [`NoteSummary`] for an indexed note, statting disk for
+    /// modification and creation times.
+    pub(crate) fn note_summary(&self, rel: &str, doc: &Document) -> NoteSummary {
+        let path = self.abs(rel);
+        NoteSummary {
+            modified: self.modified(&path),
+            created: fm_created(doc).or_else(|| self.inner.fs.created(&path)),
+            title: title(rel, doc),
+            tags: tag_names(doc),
+            path,
+        }
     }
 
     /// `path`'s modification time on disk; `None` when the stat fails or
@@ -1243,21 +1247,20 @@ pub(crate) fn working_set(
     out
 }
 
-pub(crate) fn title(rel: &str, doc: &Document) -> String {
+pub(crate) fn title_str<'a>(rel: &'a str, doc: &'a Document) -> &'a str {
     doc.frontmatter()
         .and_then(|f| f.title())
-        .map(str::to_owned)
-        .or_else(|| {
-            doc.headings()
-                .find(|h| h.level == 1)
-                .map(|h| h.text.to_string())
-        })
+        .or_else(|| doc.headings().find(|h| h.level == 1).map(|h| &*h.text))
         .unwrap_or_else(|| {
             Path::new(rel)
                 .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
         })
+}
+
+pub(crate) fn title(rel: &str, doc: &Document) -> String {
+    title_str(rel, doc).to_owned()
 }
 
 /// The first note under `dir`, breadth first, entries by name, hidden

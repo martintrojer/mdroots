@@ -182,13 +182,13 @@ impl Ctx<'_> {
             return Vec::new();
         }
         self.ws
-            .search_scored(self.store, query)
+            .search_scored_top(self.store, query, MAX_CANDIDATES + 1)
             .into_iter()
-            .filter(|(rel, (tier, _))| *tier <= 2 && rel != self.from)
+            .filter(|(rel, (tier, _))| *tier <= 2 && *rel != self.from)
             .take(MAX_CANDIDATES)
             .filter_map(|(rel, _)| {
-                let edit = self.path_text(link, &rel)?;
-                let title = title(&rel, self.store.document(&rel)?);
+                let edit = self.path_text(link, rel)?;
+                let title = title(rel, self.store.document(rel)?);
                 Some((format!("Change to {title}"), edit))
             })
             .collect()
@@ -439,16 +439,16 @@ impl Ctx<'_> {
         );
         let found: Vec<Candidate> = self
             .ws
-            .search_scored(self.store, trimmed)
+            .search_scored_top(self.store, trimmed, MAX_CANDIDATES + 1)
             .into_iter()
-            .filter(|(rel, (tier, _))| *tier <= 1 && rel != self.from)
+            .filter(|(rel, (tier, _))| *tier <= 1 && *rel != self.from)
             .take(MAX_CANDIDATES)
             .filter_map(|(rel, _)| {
-                let plain = link_text(self.store, self.from, &rel, style, None, None).ok();
+                let plain = link_text(self.store, self.from, rel, style, None, None).ok();
                 // `[[b]]`, not `[[b|b]]`.
                 let text = match plain {
                     Some(p) if wiki && p == format!("[[{trimmed}]]") => p,
-                    _ => link_text(self.store, self.from, &rel, style, None, Some(trimmed)).ok()?,
+                    _ => link_text(self.store, self.from, rel, style, None, Some(trimmed)).ok()?,
                 };
                 // In place, the new link must be one in prose or a heading
                 // (not code, a comment or frontmatter) that reaches `rel`.
@@ -460,11 +460,11 @@ impl Ctx<'_> {
                 let r = self.store.resolve_link(self.from, new, false);
                 if !matches!(new.context, Context::Prose | Context::Heading)
                     || r.status != LinkStatus::Resolved
-                    || r.targets.first() != Some(&rel)
+                    || r.targets.first().map(String::as_str) != Some(rel)
                 {
                     return None;
                 }
-                let title = title(&rel, self.store.document(&rel)?);
+                let title = title(rel, self.store.document(rel)?);
                 Some((
                     format!("Link to {title}"),
                     self.one_edit(span.clone(), text),

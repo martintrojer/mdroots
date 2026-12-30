@@ -19,7 +19,6 @@ use lsp_types::{
 use mdroots::syntax::{Heading, LineIndex, PositionEncoding};
 use mdroots::{
     Cancel, ErrorKind, FileSystem, FixKind, LinkStatus, Workspace, markdown_destination,
-    relative_path,
 };
 
 use serde_json::{Value, json};
@@ -529,13 +528,17 @@ fn nest(c: &Ctx, hs: &[Heading], i: &mut usize, parent: u8) -> Vec<DocumentSymbo
 pub(crate) fn workspace_symbols(wss: &[Workspace], query: &str) -> Vec<SymbolInformation> {
     let mut out = Vec::new();
     for ws in wss {
-        for n in ws.search_notes(query, SYMBOL_LIMIT) {
-            let Some(uri) = uri::from_path(&n.path) else {
+        let remaining = SYMBOL_LIMIT.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        for (path, title) in ws.search_note_titles(query, remaining) {
+            let Some(uri) = uri::from_path(&path) else {
                 continue;
             };
             #[allow(deprecated)] // `deprecated` is a required field in lsp-types 0.97
             out.push(SymbolInformation {
-                name: n.title,
+                name: title,
                 kind: SymbolKind::FILE,
                 tags: None,
                 deprecated: None,
@@ -623,19 +626,35 @@ pub(crate) fn completion(c: &Ctx, pos: Position) -> Result<CompletionList, Fail>
     let mut incomplete = false;
     let items = match w {
         Want::Notes(typed) => {
-            let notes = c.ws.search_notes(typed, NOTE_LIMIT);
-            incomplete = notes.len() == NOTE_LIMIT;
             // The stem, or a path when the stem is shared or would resolve
             // to another note from here: what link_to writes.
-            notes
-                .into_iter()
-                .map(|n| {
-                    let stem = file_stem(&n.path);
-                    let text = c.ws.wiki_target(&c.path, &n.path);
-                    let text = text.unwrap_or_else(|_| stem.clone());
-                    item(stem, text, CompletionItemKind::FILE, Some(n.title))
-                })
-                .collect()
+            match c.ws.search_wiki_targets(&c.path, typed, NOTE_LIMIT) {
+                Ok(notes) => {
+                    incomplete = notes.len() == NOTE_LIMIT;
+                    notes
+                        .into_iter()
+                        .map(|(path, title, text)| {
+                            item(
+                                file_stem(&path),
+                                text,
+                                CompletionItemKind::FILE,
+                                Some(title),
+                            )
+                        })
+                        .collect()
+                }
+                Err(_) => {
+                    let notes = c.ws.search_note_titles(typed, NOTE_LIMIT);
+                    incomplete = notes.len() == NOTE_LIMIT;
+                    notes
+                        .into_iter()
+                        .map(|(path, title)| {
+                            let stem = file_stem(&path);
+                            item(stem.clone(), stem, CompletionItemKind::FILE, Some(title))
+                        })
+                        .collect()
+                }
+            }
         }
         Want::Headings(note) => {
             let target = match note.trim().is_empty() {
@@ -662,20 +681,9 @@ pub(crate) fn completion(c: &Ctx, pos: Position) -> Result<CompletionList, Fail>
                 .collect()
         }
         Want::Paths => {
-            let typed = line[at..].to_lowercase();
-            let dir = c.path.parent().unwrap_or(Path::new("/")).to_path_buf();
-            let mut paths: Vec<(String, String)> =
-                c.ws.notes()
-                    .into_iter()
-                    .filter(|n| n.path != c.path)
-                    .map(|n| (relative_path(&dir, &n.path), n.title))
-                    .filter(|(p, _)| {
-                        p.to_lowercase().contains(&typed)
-                            || markdown_destination(p).to_lowercase().contains(&typed)
-                    })
-                    .collect();
-            incomplete = paths.len() > NOTE_LIMIT;
-            paths.truncate(NOTE_LIMIT);
+            let (paths, has_more) =
+                c.ws.complete_relative_paths(&c.path, &line[at..], NOTE_LIMIT)?;
+            incomplete = has_more;
             // The label is the path; the inserted destination is encoded.
             paths
                 .into_iter()
@@ -1078,7 +1086,7 @@ mod tests {
 
     #[test]
     fn relative_paths() {
-        let r = |a: &str, b: &str| relative_path(Path::new(a), Path::new(b));
+        let r = |a: &str, b: &str| mdroots::relative_path(Path::new(a), Path::new(b));
         assert_eq!(r("/v/notes", "/v/concepts/b.md"), "../concepts/b.md");
         assert_eq!(r("/v", "/v/a.md"), "a.md");
         assert_eq!(r("/v/notes/../concepts", "/v/a.md"), "../a.md");
