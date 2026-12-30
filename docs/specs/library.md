@@ -120,7 +120,7 @@ let r = ws.root();                                             // RootInfo { pat
 println!("{} ({:?}, {})", r.path.display(), r.mode, r.reason);
 let fs = ws.fs();                                              // &dyn FileSystem the workspace reads through (the embedder's, else StdFs)
 let role = ws.role();                                          // Some(Role::Reconciler | Role::Peer); None = memory
-let db = ws.cache();                                           // Some(<cache>/roots/<id>.v2.db); None = memory
+let db = ws.cache();                                           // Some(<cache>/roots/<id>.v3.db); None = memory
 ws.refresh(&cancel)?;                                          // pick up changes on disk (§3.4)
 let changed = ws.refresh_paths(&paths, &cancel)?;              // Vec<PathBuf>: just these paths; what changed
 let on = ws.watching();                                        // a native watcher runs (Options::watch)

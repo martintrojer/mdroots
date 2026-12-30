@@ -272,3 +272,75 @@ fn the_db_and_the_naive_scan_fold_alike() {
         assert_eq!(m, want, "memory {q:?}");
     }
 }
+
+#[test]
+fn promoted_peer_resumes_partial_fts_index_and_matches_memory() {
+    use std::time::Duration;
+
+    let (tmp, dir) = zkvault();
+    let note = dir.join("journal/2026/W40.md");
+    let opts = std_opts().cache_dir(tmp.path().join("cache"));
+
+    // First workspace is the reconciler; its DB starts with fts_complete = 0.
+    let rec = Workspace::open_for(&note, opts.clone()).unwrap();
+    assert_eq!(rec.role(), Some(Role::Reconciler));
+    let db_path = rec.cache().unwrap().to_path_buf();
+
+    // Simulate a partial FTS fill (e.g. cancelled/stopped mid-fill).
+    {
+        let mut db = mdroots::index::IndexDb::open(&db_path).unwrap();
+        assert!(!db.fts_complete().unwrap());
+        let done = db.ensure_fts_chunk(2, Duration::from_secs(5)).unwrap();
+        assert!(!done);
+        assert!(!db.fts_complete().unwrap());
+        assert!(db.fts_last_id().unwrap() > 0);
+    }
+
+    // Peer opens while reconciler is alive and FTS is partial.
+    let peer = Workspace::open_for(&note, opts.clone()).unwrap();
+    assert_eq!(peer.role(), Some(Role::Peer));
+    assert!(!search(&peer, "gardening").is_empty());
+
+    // Reconciler exits; peer promotes on refresh and sees disk edits/removes.
+    drop(rec);
+    fs::write(&note, "# W40\n\npromoted_edit_token\n").unwrap();
+    let extra = dir.join("new_after_promote.md");
+    fs::write(&extra, "# Extra\n\npromoted_added_token\n").unwrap();
+    peer.refresh(&Cancel::new()).unwrap();
+    assert_eq!(peer.role(), Some(Role::Reconciler));
+
+    // First search as promoted reconciler resumes FTS to completion.
+    let mem = Workspace::open_for(&note, std_opts().index(IndexMode::Memory)).unwrap();
+    for q in [
+        "promoted_edit_token",
+        "promoted_added_token",
+        "gardening",
+        "retro",
+        "week",
+    ] {
+        assert_eq!(paths(&search(&peer, q)), paths(&search(&mem, q)), "{q}");
+    }
+    let db = mdroots::index::IndexDb::open(&db_path).unwrap();
+    assert!(db.fts_complete().unwrap());
+}
+
+#[test]
+fn latin1_note_is_searchable_in_db_and_memory() {
+    let (tmp, dir) = zkvault();
+    let latin1_note = dir.join("latin1.md");
+    fs::write(&latin1_note, b"# Caf\xe9\n\nlatin1_workspace_token \xff\n").unwrap();
+
+    let db =
+        Workspace::open_for(&latin1_note, std_opts().cache_dir(tmp.path().join("cache"))).unwrap();
+    assert_eq!(db.role(), Some(Role::Reconciler));
+    let mem = Workspace::open_for(&latin1_note, std_opts().index(IndexMode::Memory)).unwrap();
+
+    assert_eq!(
+        paths(&search(&db, "latin1_workspace_token")),
+        BTreeSet::from([latin1_note.clone()])
+    );
+    assert_eq!(
+        paths(&search(&mem, "latin1_workspace_token")),
+        BTreeSet::from([latin1_note])
+    );
+}

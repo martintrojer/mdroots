@@ -3,29 +3,36 @@
 //! so a process can hydrate its in-memory index without opening unchanged
 //! files. The DB is a disposable cache: correctness never depends on it.
 //! An [FTS5](https://sqlite.org/fts5.html) table `fts` mirrors each row's
-//! content for [`IndexDb::search`]; its rowid is the `files` row id.
+//! content for [`IndexDb::search`]; its rowid is the `files` row id. `fts`
+//! is populated lazily on the first search via [`IndexDb::ensure_fts`] in
+//! resumable short transactions, then maintained inline by [`IndexDb::apply`].
 //!
-//! Only the reconciler (see [`crate::lock`]) calls [`IndexDb::apply`]. Every
-//! write is one `BEGIN IMMEDIATE` transaction, because a deferred
-//! read-then-write transaction gets `SQLITE_BUSY` at once and ignores
-//! `busy_timeout`.
+//! Only the reconciler (see [`crate::lock`]) calls [`IndexDb::apply`] or
+//! [`IndexDb::ensure_fts`]. Every write is one `BEGIN IMMEDIATE` transaction,
+//! because a deferred read-then-write transaction gets `SQLITE_BUSY` at once
+//! and ignores `busy_timeout`.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mdroots_core::{Error, ErrorKind};
+use mdroots_core::{Cancel, Error, ErrorKind};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 
 /// Schema version; also part of the DB file name, so binaries with
 /// different schemas never share a file.
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 
 /// `change_log` keeps this many newest entries. Nothing reads the log yet:
 /// peers re-stat every row on each sync.
 const CHANGE_LOG_KEEP: i64 = 10_000;
+
+/// Rows per [`IndexDb::ensure_fts`] transaction.
+const FTS_CHUNK_ROWS: usize = 200;
+/// Time budget per [`IndexDb::ensure_fts`] transaction.
+const FTS_CHUNK_TIME: Duration = Duration::from_millis(50);
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS files(
@@ -176,16 +183,50 @@ impl IndexDb {
 
     fn init(mut conn: Connection, generation: &str) -> Result<IndexDb, Error> {
         conn.busy_timeout(Duration::from_secs(2)).map_err(sql_err)?;
-        conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .map_err(sql_err)?;
-        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
-            .map_err(sql_err)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))
+                .map_err(sql_err)?;
+        }
+        conn.execute_batch(
+            "PRAGMA synchronous=NORMAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA cache_size=-8192;",
+        )
+        .map_err(sql_err)?;
+        // Fast path for an already-initialised DB: verify schema read-only
+        // without acquiring a write lock (so peers never contend with an
+        // in-progress reconciler write or FTS fill).
+        match conn
+            .query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+        {
+            Ok(Some(schema)) if schema == SCHEMA.to_string() => return Ok(IndexDb { conn }),
+            Ok(Some(schema)) => {
+                return Err(Error::new(ErrorKind::Corrupt, format!("schema {schema}")));
+            }
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+                ) =>
+            {
+                return Err(sql_err(e));
+            }
+            Ok(None) | Err(_) => {}
+        }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_err)?;
         tx.execute_batch(SCHEMA_SQL).map_err(sql_err)?;
         tx.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema', ?1), ('generation', ?2)",
+            "INSERT OR IGNORE INTO meta(key, value)
+             VALUES ('schema', ?1), ('generation', ?2), ('fts_complete', '0'), ('fts_last_id', '0')",
             params![SCHEMA.to_string(), generation],
         )
         .map_err(sql_err)?;
@@ -246,12 +287,21 @@ impl IndexDb {
     /// effective change to `change_log` (`add`: new row, `mod`: replaced
     /// row, `del`: deleted row; removing a missing row logs nothing), then
     /// trim `change_log` to its newest 10,000 entries.
+    ///
+    /// FTS5 maintenance depends on `meta.fts_complete` / `meta.fts_last_id`:
+    /// - `fts_complete == "1"`: maintain `fts` inline for every upsert/remove.
+    /// - `fts_complete == "0"` and `fts_last_id == 0`: skip `fts` writes.
+    /// - `fts_complete == "0"` and `fts_last_id > 0`: maintain `fts` only for
+    ///   rows with `id <= fts_last_id`; rows with `id > fts_last_id` will be
+    ///   indexed when [`IndexDb::ensure_fts`] resumes.
     pub fn apply(&mut self, changes: &[Change]) -> Result<(), Error> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_err)?;
         {
+            let (fts_complete, fts_last_id) = read_fts_state(&tx)?;
+            let maintain_fts = fts_complete || fts_last_id > 0;
             let mut id_of = tx
                 .prepare_cached("SELECT id FROM files WHERE path = ?1")
                 .map_err(sql_err)?;
@@ -302,13 +352,22 @@ impl IndexDb {
                                 now
                             ])
                             .map_err(sql_err)?;
-                        // The id survives ON CONFLICT DO UPDATE.
-                        let id: i64 = id_of.query_row([&f.path], |r| r.get(0)).map_err(sql_err)?;
-                        fts_del.execute([id]).map_err(sql_err)?;
-                        let body = String::from_utf8_lossy(&f.content);
-                        fts_add
-                            .execute(params![id, f.path, body.as_ref()])
-                            .map_err(sql_err)?;
+                        if maintain_fts {
+                            // The id survives ON CONFLICT DO UPDATE.
+                            let id: i64 = match had {
+                                Some(id) => id,
+                                None => {
+                                    id_of.query_row([&f.path], |r| r.get(0)).map_err(sql_err)?
+                                }
+                            };
+                            if fts_complete || id <= fts_last_id {
+                                fts_del.execute([id]).map_err(sql_err)?;
+                                let body = String::from_utf8_lossy(&f.content);
+                                fts_add
+                                    .execute(params![id, f.path, body.as_ref()])
+                                    .map_err(sql_err)?;
+                            }
+                        }
                         let kind = if had.is_some() { "mod" } else { "add" };
                         log.execute(params![f.path, kind]).map_err(sql_err)?;
                     }
@@ -324,12 +383,14 @@ impl IndexDb {
                         .map_err(sql_err)?;
                     }
                     Change::Remove(p) => {
-                        let id: Option<i64> = id_of
-                            .query_row([p], |r| r.get(0))
-                            .optional()
-                            .map_err(sql_err)?;
-                        if let Some(id) = id {
-                            fts_del.execute([id]).map_err(sql_err)?;
+                        if maintain_fts {
+                            let id: Option<i64> = id_of
+                                .query_row([p], |r| r.get(0))
+                                .optional()
+                                .map_err(sql_err)?;
+                            if let Some(id) = id.filter(|&id| fts_complete || id <= fts_last_id) {
+                                fts_del.execute([id]).map_err(sql_err)?;
+                            }
                         }
                         if remove.execute([p]).map_err(sql_err)? > 0 {
                             log.execute(params![p, "del"]).map_err(sql_err)?;
@@ -344,6 +405,104 @@ impl IndexDb {
             .map_err(sql_err)?;
         }
         tx.commit().map_err(sql_err)
+    }
+
+    /// Whether the `fts` table has caught up to every row in `files`.
+    pub fn fts_complete(&self) -> Result<bool, Error> {
+        Ok(read_fts_state(&self.conn)?.0)
+    }
+
+    /// Highest `files.id` indexed into `fts` so far (`0` before the first
+    /// fill chunk).
+    pub fn fts_last_id(&self) -> Result<i64, Error> {
+        Ok(read_fts_state(&self.conn)?.1)
+    }
+
+    /// Lazily populate `fts` in resumable short transactions (at most 200
+    /// rows or 50 ms each), checking `cancel` between transactions.
+    ///
+    /// Returns `Ok(())` once `fts_complete == "1"` (a no-op if already
+    /// complete), or `Err(Cancelled)` if cancelled mid-fill (committed
+    /// chunks remain and the next call resumes from `fts_last_id`).
+    pub fn ensure_fts(&mut self, cancel: &Cancel) -> Result<(), Error> {
+        if self.fts_complete()? {
+            return Ok(());
+        }
+        loop {
+            cancel.check()?;
+            if self.ensure_fts_chunk(FTS_CHUNK_ROWS, FTS_CHUNK_TIME)? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Run at most one `BEGIN IMMEDIATE` chunk of [`IndexDb::ensure_fts`],
+    /// indexing up to `max_rows` rows or until `max_time` elapses (always
+    /// making progress on at least one row when rows remain). Returns `true`
+    /// once `fts_complete` is `"1"`.
+    pub fn ensure_fts_chunk(&mut self, max_rows: usize, max_time: Duration) -> Result<bool, Error> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
+        let (complete, mut last_id) = read_fts_state(&tx)?;
+        if complete {
+            tx.commit().map_err(sql_err)?;
+            return Ok(true);
+        }
+        let max_rows = max_rows.max(1);
+        let limit = i64::try_from(max_rows.saturating_add(1)).unwrap_or(i64::MAX);
+        let started = Instant::now();
+        let mut done = true;
+        {
+            let mut select = tx
+                .prepare_cached(
+                    "SELECT id, path, content FROM files WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
+                )
+                .map_err(sql_err)?;
+            let mut fts_add = tx
+                .prepare_cached("INSERT INTO fts(rowid, path, body) VALUES (?1, ?2, ?3)")
+                .map_err(sql_err)?;
+            let mut rows = select.query(params![last_id, limit]).map_err(sql_err)?;
+            let mut count = 0usize;
+            while let Some(r) = rows.next().map_err(sql_err)? {
+                if count >= max_rows || (count > 0 && started.elapsed() >= max_time) {
+                    done = false;
+                    break;
+                }
+                let id: i64 = r.get(0).map_err(sql_err)?;
+                let path = r
+                    .get_ref(1)
+                    .map_err(sql_err)?
+                    .as_str()
+                    .map_err(|e| Error::new(ErrorKind::Io, e.to_string()))?;
+                let content = r
+                    .get_ref(2)
+                    .map_err(sql_err)?
+                    .as_blob()
+                    .map_err(|e| Error::new(ErrorKind::Io, e.to_string()))?;
+                let body = String::from_utf8_lossy(content);
+                fts_add
+                    .execute(params![id, path, body.as_ref()])
+                    .map_err(sql_err)?;
+                last_id = id;
+                count += 1;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('fts_last_id', ?1)",
+            [last_id.to_string()],
+        )
+        .map_err(sql_err)?;
+        if done {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('fts_complete', '1')",
+                [],
+            )
+            .map_err(sql_err)?;
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(done)
     }
 
     /// Full-text search over the cached contents: up to `limit` notes as
@@ -373,6 +532,30 @@ impl IndexDb {
             .map_err(sql_err)?;
         rows.collect::<Result<_, _>>().map_err(sql_err)
     }
+}
+
+/// Read `(fts_complete, fts_last_id)` from `meta`.
+fn read_fts_state(conn: &Connection) -> Result<(bool, i64), Error> {
+    let complete = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'fts_complete'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+        .is_some_and(|v| v == "1");
+    let last_id = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'fts_last_id'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql_err)?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    Ok((complete, last_id))
 }
 
 /// The FTS5 query for the plain-text `query` (see [`IndexDb::search`]);

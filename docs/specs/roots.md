@@ -193,7 +193,7 @@ Built, except what is marked planned ([ROADMAP](../ROADMAP.md)).
 
 Base dir: D5 (the chain and why it must be local; selection in [index §1.7](index.md#17-files-and-connections)). A registry that cannot be opened also leaves the session in memory (planned: also a full disk at write time). `Options::cache_dir` (the CLI's `MDROOTS_CACHE_DIR`) replaces the chain. Processes with different base dirs (e.g. `XDG_CACHE_HOME` set in some shells only) get separate reconcilers; `mdroots roots` prints the root's DB path (`cache:`) and this process's role (`role: reconciler|peer`, or `cache: memory`, `role: none`).
 
-`<db>` = `<id>.v<schema>` (`<id>.v2` at schema 2), so each schema version has its own file and locks. One lock scope per root and schema: `<db>.lock` and `<db>.open` cover every generation file of `<db>`.
+`<db>` = `<id>.v<schema>` (`<id>.v3` at schema 3), so each schema version has its own file and locks. One lock scope per root and schema: `<db>.lock` and `<db>.open` cover every generation file of `<db>`.
 
 | Path | Purpose |
 |---|---|
@@ -266,7 +266,7 @@ Registry table (`roots.v1.db`, `SqliteRegistry`; one row per `RootRecord`):
 | `rate_confirmations` | the §1 stage 4 two-measurement rule |
 | `decided_at_ms`, `last_seen_ms` | when the row was decided; when a process last opened or refreshed the root (stamped at most hourly), for GC |
 | `reason` | the one-line explanation |
-| `db_file` | the per-root DB's file name: `<root_id>.v2.db`, or `<root_id>.v2-<gen8>.db` after a rebuild |
+| `db_file` | the per-root DB's file name: `<root_id>.v3.db`, or `<root_id>.v3-<gen8>.db` after a rebuild |
 
 plus `meta(key, value)` with the registry schema and `gc_at` (last GC run). Rows that do not decode (an unknown mode from a newer binary) are skipped; SQLite read errors count as a miss, since the registry is a cache. Overlap checks and inserts share one `BEGIN IMMEDIATE`, so two processes inserting the same root get one row.
 

@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use mdroots_core::{Cancel, Error};
+use mdroots_core::{Cancel, Error, ErrorKind};
 use mdroots_index::Role;
 use unicode_normalization::char::is_combining_mark;
 
@@ -52,11 +52,16 @@ impl Workspace {
         // store are taken (overlays, then the store).
         let overlay_count = self.overlays().len();
         let db_hits = {
-            let index = self.index();
-            match index.as_ref() {
-                Some(ix) if ix.locks.role() == Role::Reconciler => {
-                    Some(ix.db.search(query, limit.saturating_add(overlay_count))?)
-                }
+            let mut index = self.index();
+            match index.as_mut() {
+                Some(ix) if ix.locks.role() == Role::Reconciler => match ix.db.ensure_fts(cancel) {
+                    Ok(()) if ix.db.fts_complete().unwrap_or(false) => ix
+                        .db
+                        .search(query, limit.saturating_add(overlay_count))
+                        .ok(),
+                    Err(e) if e.kind() == ErrorKind::Cancelled => return Err(e),
+                    Ok(()) | Err(_) => None,
+                },
                 _ => None,
             }
         };
