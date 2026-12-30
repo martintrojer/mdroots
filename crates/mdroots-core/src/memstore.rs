@@ -671,6 +671,33 @@ impl MemStore {
         })
     }
 
+    /// Calls `f` for each backlink to `root_rel` as `(from_root_rel, from_doc, link)`,
+    /// sorted by source path, then link order.
+    pub fn visit_backlinks<'a>(
+        &'a self,
+        root_rel: &str,
+        mut f: impl FnMut(&'a str, &'a Document, &'a Link),
+    ) {
+        let index = self.backlinks_index();
+        let Some(refs) = self
+            .paths
+            .get(root_rel)
+            .and_then(|&id| index.by_target.get(id as usize))
+        else {
+            return;
+        };
+        for &(from, elem_idx) in refs {
+            let slot = self.slot(from);
+            let Some(doc) = slot.entry.current() else {
+                continue;
+            };
+            let Some(Element::Link(l)) = doc.elements().get(elem_idx) else {
+                continue;
+            };
+            f(&slot.path, doc, l);
+        }
+    }
+
     /// Links from any note whose targets include `root_rel` (Resolved or
     /// Ambiguous), in referencing contexts only; sorted by source path,
     /// then link order. Answered from a reverse index of every note's

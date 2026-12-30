@@ -2956,3 +2956,144 @@ fn hover_and_references_on_a_frontmatter_tag() {
     assert_eq!(r, Value::Null);
     c.shutdown().unwrap();
 }
+
+#[test]
+fn code_lenses_dedupe_title_by_line_but_not_anchors_and_skip_self() {
+    let v = Vault::corpus("zk-min");
+    v.write(
+        "hub.md",
+        "# Hub\n\nSelf [[hub]] and [[hub#Sec]] and [[#Sec]].\n\n## Sec\n",
+    );
+    v.write(
+        "other.md",
+        "# Other\n\nSame line: [[hub#Sec]] and [[hub#Sec]].\nNext line: [[hub]].\n",
+    );
+    let mut c = session(&v, UTF8, &["hub.md"]);
+    let uri = v.uri("hub.md");
+    let got = lenses(&mut c, &uri);
+    assert_eq!(
+        got,
+        [
+            (
+                0,
+                "2 backlinks".to_owned(),
+                "mdroots.backlinks".to_owned(),
+                json!([uri, { "line": 0, "character": 0 }]),
+            ),
+            (
+                4,
+                "2 links".to_owned(),
+                "mdroots.anchorLinks".to_owned(),
+                json!([uri, "sec"]),
+            ),
+        ]
+    );
+    let r = ok(c.request(
+        "workspace/executeCommand",
+        command(
+            "mdroots.backlinks",
+            json!([uri, { "line": 0, "character": 0 }]),
+        ),
+    ));
+    assert_eq!(
+        spots(&r),
+        [spot("other.md", 2, 11), spot("other.md", 3, 11)]
+    );
+    let r = ok(c.request(
+        "workspace/executeCommand",
+        command("mdroots.anchorLinks", json!([uri, "sec"])),
+    ));
+    assert_eq!(
+        spots(&r),
+        [spot("other.md", 2, 11), spot("other.md", 2, 27)]
+    );
+    c.shutdown().unwrap();
+}
+
+#[test]
+fn nested_link_cursor_features_match_source_order() {
+    let v = Vault::corpus("zk-min");
+    v.write("a.png", "png");
+    v.write("target.md", "# Target Note\n\nBody of target.\n");
+    v.write("other.md", "# Other\n\nSee [t](target.md).\n");
+    v.write(
+        "nested.md",
+        "# Nested\n\n[![img](a.png)](target.md)\n\n[![img](target.md)](missing.md)\n\nPlain prose here.\n",
+    );
+    let mut c = session(&v, UTF8, &["nested.md"]);
+    let uri = v.uri("nested.md");
+    let ranges = |r: &Value| {
+        r.as_array()
+            .unwrap()
+            .iter()
+            .map(|h| (h["range"].clone(), h["kind"].clone()))
+            .collect::<Vec<_>>()
+    };
+
+    // Cursor at col 5 on line 2: inside both outer `[![img](a.png)](target.md)` (0..26)
+    // and inner `![img](a.png)` (1..14). Outer link wins.
+    let r = ok(c.request("textDocument/hover", at(&uri, 2, 5)));
+    assert_eq!(
+        r["contents"]["value"],
+        "**Target Note**\n\n# Target Note\n\nBody of target."
+    );
+    assert_eq!(r["range"], range(2, 0, 2, 26));
+
+    let r = ok(c.request("textDocument/references", at(&uri, 2, 5)));
+    assert_eq!(
+        spots(&r),
+        [
+            spot("nested.md", 2, 0),
+            spot("nested.md", 4, 1),
+            spot("other.md", 2, 4),
+        ]
+    );
+
+    let r = ok(c.request("textDocument/prepareRename", at(&uri, 2, 5)));
+    assert_eq!(
+        r,
+        json!({ "range": range(2, 0, 2, 26), "placeholder": "target" })
+    );
+
+    let r = ok(c.request("textDocument/documentHighlight", at(&uri, 2, 5)));
+    assert_eq!(
+        ranges(&r),
+        [
+            (range(2, 0, 2, 26), json!(1)),
+            (range(4, 1, 4, 18), json!(1)),
+        ]
+    );
+
+    // Cursor at col 5 on line 4: inside broken outer `[![img](target.md)](missing.md)` (0..31)
+    // and resolved inner `![img](target.md)` (1..18).
+    let r = ok(c.request("textDocument/hover", at(&uri, 4, 5)));
+    assert_eq!(r["contents"]["value"], "broken link");
+    assert_eq!(r["range"], range(4, 0, 4, 31));
+
+    let r = ok(c.request("textDocument/references", at(&uri, 4, 5)));
+    assert_eq!(r, json!([]));
+
+    let r = ok(c.request("textDocument/prepareRename", at(&uri, 4, 5)));
+    assert_eq!(r, Value::Null);
+
+    // documentHighlight skips broken outer and finds resolved inner link to target.md.
+    let r = ok(c.request("textDocument/documentHighlight", at(&uri, 4, 5)));
+    assert_eq!(
+        ranges(&r),
+        [
+            (range(2, 0, 2, 26), json!(1)),
+            (range(4, 1, 4, 18), json!(1)),
+        ]
+    );
+
+    // Plain prose: early exit, no link/highlight/rename.
+    for method in [
+        "textDocument/hover",
+        "textDocument/prepareRename",
+        "textDocument/documentHighlight",
+    ] {
+        let r = ok(c.request(method, at(&uri, 6, 4)));
+        assert_eq!(r, Value::Null, "{method}");
+    }
+    c.shutdown().unwrap();
+}

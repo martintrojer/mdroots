@@ -3,14 +3,14 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use mdroots_core::memstore::{counts, heading_index};
 use mdroots_core::{Error, ErrorKind, MemStore};
 use mdroots_resolve::ladder::LinkStatus;
-use mdroots_syntax::{Document, Heading, Link, LinkKind, Value};
+use mdroots_syntax::{Document, Heading, Link, LinkKind, PositionEncoding, Value};
 
 use crate::links::{markdown_destination, needs_md_encoding, wiki_target};
 use crate::workspace::{Backlink, NoteSummary, Workspace, title, title_str};
@@ -246,15 +246,66 @@ impl Workspace {
             .map(|f| f.range.clone()))
     }
 
+    /// Title backlink count (distinct `(from, line)` pairs from other notes)
+    /// and per-heading anchor backlink counts (not deduplicated by line, from
+    /// other notes; headings without any are left out), computed in one pass
+    /// without cloning source texts or allocating [`Backlink`] values.
+    pub fn backlink_counts(&self, path: &Path) -> Result<(usize, Vec<(usize, usize)>), Error> {
+        let rel = self.rel(path)?;
+        let store = self.store();
+        let Some(doc) = store.document(&rel) else {
+            return Ok((0, Vec::new()));
+        };
+        let mut title_count = 0usize;
+        let mut anchor_counts: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut cur_from: Option<&str> = None;
+        let mut seen_lines: HashSet<u32> = HashSet::new();
+        store.visit_backlinks(&rel, |from, from_doc, l| {
+            if from == rel {
+                return;
+            }
+            if cur_from != Some(from) {
+                cur_from = Some(from);
+                seen_lines.clear();
+            }
+            let (line, _) = from_doc.line_index().line_col(
+                from_doc.source(),
+                l.range.start,
+                PositionEncoding::Utf8,
+            );
+            if seen_lines.insert(line) {
+                title_count += 1;
+            }
+            if let Some(a) = l.target().anchor()
+                && let Some(i) = heading_index(doc, a)
+            {
+                *anchor_counts.entry(i).or_default() += 1;
+            }
+        });
+        Ok((title_count, anchor_counts.into_iter().collect()))
+    }
+
     /// For each heading of the note (by index in [`outline`](Self::outline))
     /// that links from other notes name by anchor, the number of such
     /// links; headings without any are left out. A link names the first
     /// heading its anchor matches, as in [`goto`](Self::goto).
     pub fn anchor_backlinks(&self, path: &Path) -> Result<Vec<(usize, usize)>, Error> {
+        let rel = self.rel(path)?;
+        let store = self.store();
+        let Some(doc) = store.document(&rel) else {
+            return Ok(Vec::new());
+        };
         let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
-        for (i, _) in self.anchored(path)? {
-            *counts.entry(i).or_default() += 1;
-        }
+        store.visit_backlinks(&rel, |from, _, l| {
+            if from == rel {
+                return;
+            }
+            if let Some(a) = l.target().anchor()
+                && let Some(i) = heading_index(doc, a)
+            {
+                *counts.entry(i).or_default() += 1;
+            }
+        });
         Ok(counts.into_iter().collect())
     }
 
@@ -308,6 +359,13 @@ impl Workspace {
         let Some(doc) = store.document(&rel) else {
             return Ok(Vec::new());
         };
+        let on_link = doc.links().any(|l| l.range.contains(&offset));
+        let heading = (!on_link)
+            .then(|| doc.headings().position(|h| h.range.contains(&offset)))
+            .flatten();
+        if !on_link && heading.is_none() {
+            return Ok(Vec::new());
+        }
         // Counting links with a resolved best target (root-relative).
         let links: Vec<_> = store
             .links(&rel)
@@ -329,10 +387,10 @@ impl Workspace {
                 .map(|(l, _)| l.range.clone())
                 .collect());
         }
-        if doc.links().any(|l| l.range.contains(&offset)) {
+        if on_link {
             return Ok(Vec::new());
         }
-        let Some(h) = doc.headings().position(|h| h.range.contains(&offset)) else {
+        let Some(h) = heading else {
             return Ok(Vec::new());
         };
         Ok(links
