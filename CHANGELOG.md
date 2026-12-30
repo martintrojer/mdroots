@@ -4,6 +4,47 @@ All crates share one version. `mdroots` (the library) and `mdroots-cli` (the
 `mdroots` binary) are the public crates; the `mdroots-*` crates they depend
 on are internal and pinned to the exact version.
 
+## 0.4.3
+
+- **Major performance release** across LSP, CLI, core indexing, syntax,
+  and resolution (15 low-risk performance PRs, all verified with
+  cross-family differential fuzzing and updated benchmark numbers in
+  `README.md` and [docs/research/benchmark.md](docs/research/benchmark.md)):
+  - **Incremental `MemStore` cache patching** (#6): same-key edits patch
+    backlinks, diagnostic policy, and convention vote caches in place
+    instead of rebuilding whole-vault caches on every keystroke
+    (148×–4,176× faster post-edit LSP responses).
+  - **LSP completion, symbols, viewport, and hub notes** (#3, #10, #13):
+    zero-stat top-K completion & `workspace/symbol` (139×–1,780×),
+    fast `codeLens` backlink counting & single-cursor link lookup
+    (14×–25×), and viewport-filtered `codeAction` / `inlayHint`
+    (23×–1,360×).
+  - **Link graph, rename, search, query, and CLI `check`** (#2, #4, #11,
+    #15): cached adjacency lists for graph queries (13.7×–55,652×),
+    `PostMoveOverlay` rename with cancellable cold backlink builds
+    (557×–7,348×), zero-alloc streaming naive search & path-only FTS
+    (52×–104×), deferred-stat `Workspace::query` (9×–10,000×), and
+    batched `Workspace::line_cols` + buffered stdout in `mdroots check`
+    (~4×).
+  - **SQLite index & refresh** (#5, #7): lazy resumable chunked FTS5
+    fill (`SCHEMA = 3`, transparent automatic rebuild; 8×–9.7× faster
+    cold writes, 2.3×–4.1× smaller DB before search), targeted
+    `IndexDb::rows_for_paths` (1,138×), watcher pre-dedup, and lazy text
+    in `mdroots.check` (-165 MiB peak RSS).
+  - **Parser, frontmatter, huge files, and resolution ladder** (#8, #9,
+    #12, #14, #16): `memchr`-accelerated scanning (~2× parse throughput,
+    141 MB/s), fixes for 4 O(N²) parser bugs and O(K²) frontmatter
+    flattening, lazy `HeadingIndex` / `BlockIdIndex` and `LineIndex`
+    1 KiB checkpoints, zero-alloc ambiguous ranking, pinned
+    `reporting_policy` fast-path, lazy ladder steps, and `on_disk` stat
+    deduplication.
+- **Additive library methods**: `Workspace::line_cols`,
+  `Workspace::matching_paths`, `MemStore::reporting_policy`,
+  `MemStore::visit_backlinks`, `MemStore::backlinks_cancellable`,
+  `MemStore::graph_{out,in,orphans,missing_backlinks,related}`,
+  `DiagnosticPolicy::{diagnostic_for_link,pinned_for_conventions}`,
+  `HeadingIndex`, and `IndexDb::{rows_for_paths,search_paths,ensure_fts}`.
+
 ## 0.4.2
 
 - **Multi-channel distribution**: release builds now publish Homebrew
