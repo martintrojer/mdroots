@@ -169,9 +169,10 @@ impl Workspace {
                 if parent(old) != parent(new) {
                     cands.push(old.clone());
                 }
-                for (from, _) in store.backlinks(old) {
+                for (from, _) in store.backlinks_cancellable(old, cancel)? {
                     cands.push(from);
                 }
+                cancel.check()?;
             }
             cands.sort();
             cands.dedup();
@@ -274,7 +275,7 @@ impl Workspace {
                             &src[span.end..link.range.end]
                         );
                         lands_after_with(
-                            |from, l| post.resolve_link(from, l, false),
+                            |from, l| post.resolve_link(from, l),
                             from_after,
                             &spliced,
                             t,
@@ -472,9 +473,9 @@ impl<'a> PostMoveOverlay<'a> {
         self.base.document(rel)
     }
 
-    fn resolve_link(&self, from_root_rel: &str, link: &Link, allow_partial: bool) -> Resolution {
+    fn resolve_link(&self, from_root_rel: &str, link: &Link) -> Resolution {
         let mut ctx = ResolveCtx::new(&self.env, self);
-        ctx.allow_partial = allow_partial;
+        ctx.allow_partial = false;
         ctx.root_abs = Some(&self.env.root);
         ctx.code_dirs = self.code_dirs;
         ctx.docs_dir = self.conventions.docs_dir.as_deref();
@@ -496,34 +497,9 @@ impl KeyLookup for PostMoveOverlay<'_> {
         out
     }
 
-    fn partial(&self, needle: &str) -> Vec<String> {
-        let mut out = self.base.partial(needle);
-        if !self.removed.is_empty() {
-            out.retain(|p| !self.removed.contains(p));
-        }
-        let added_having = |kind: KeyKind| -> Vec<String> {
-            self.added_index
-                .get(&kind)
-                .into_iter()
-                .flat_map(|m| {
-                    m.iter()
-                        .filter(|(k, _)| k.contains(needle))
-                        .flat_map(|(_, paths)| paths.iter().cloned())
-                })
-                .collect()
-        };
-        let extra = added_having(KeyKind::Stem);
-        let extra = if extra.is_empty() && out.is_empty() {
-            added_having(KeyKind::Path)
-        } else {
-            extra
-        };
-        if !extra.is_empty() {
-            out.extend(extra);
-            out.sort();
-            out.dedup();
-        }
-        out
+    fn partial(&self, _needle: &str) -> Vec<String> {
+        // `rename` never requests partial matches.
+        Vec::new()
     }
 }
 

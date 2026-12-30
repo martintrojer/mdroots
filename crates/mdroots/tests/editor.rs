@@ -1341,3 +1341,80 @@ fn rename_stem_collision_created_and_resolved() {
     );
     assert!(got.is_empty(), "expected no edits, got {got:?}");
 }
+
+#[test]
+fn rename_note_cancels_mid_cold_backlink_build_without_partial_cache() {
+    use mdroots_core::{FsKind, Meta};
+    use std::io;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CancelOnStatFs {
+        inner: MemFs,
+        armed: AtomicBool,
+        cancel: Cancel,
+        after_cancel_stats: AtomicUsize,
+    }
+
+    impl FileSystem for CancelOnStatFs {
+        fn read(&self, p: &Path) -> io::Result<(Arc<[u8]>, Meta)> {
+            self.inner.read(p)
+        }
+        fn stat(&self, p: &Path) -> io::Result<Meta> {
+            if self.armed.load(Ordering::Relaxed) {
+                if p.ends_with("trigger-cancel.txt") {
+                    self.cancel.cancel();
+                } else if p.ends_with("after-cancel.txt") {
+                    self.after_cancel_stats.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            self.inner.stat(p)
+        }
+        fn read_dir(&self, p: &Path) -> io::Result<Vec<(String, Meta)>> {
+            self.inner.read_dir(p)
+        }
+        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+            self.inner.canonicalize(p)
+        }
+        fn case_sensitive(&self, dir: &Path) -> bool {
+            self.inner.case_sensitive(dir)
+        }
+        fn fs_kind(&self, dir: &Path) -> FsKind {
+            self.inner.fs_kind(dir)
+        }
+    }
+
+    let files = [
+        ("/v/.mdroots", ""),
+        ("/v/a.md", "[t](target.md) [x](trigger-cancel.txt)\n"),
+        ("/v/b.md", "[t](target.md) [y](after-cancel.txt)\n"),
+        ("/v/c.md", "[t](target.md) [y](after-cancel.txt)\n"),
+        ("/v/d.md", "[t](target.md) [y](after-cancel.txt)\n"),
+        ("/v/target.md", "# Target\n"),
+    ];
+    let (mem, probe) = both(&files);
+    let cancel = Cancel::new();
+    let fs = Arc::new(CancelOnStatFs {
+        inner: mem,
+        armed: AtomicBool::new(false),
+        cancel: cancel.clone(),
+        after_cancel_stats: AtomicUsize::new(0),
+    });
+    let ws =
+        Workspace::open_for(Path::new("/v/target.md"), opts(fs.clone(), Arc::new(probe))).unwrap();
+
+    // Cold backlink cache: arm the trigger so `a.md` cancels mid-build.
+    fs.armed.store(true, Ordering::Relaxed);
+    let err = ws
+        .rename_note(Path::new("/v/target.md"), Path::new("/v/moved.md"), &cancel)
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Cancelled);
+    assert!(cancel.is_cancelled());
+    // Stopped before scanning b.md, c.md, d.md.
+    assert_eq!(fs.after_cancel_stats.load(Ordering::Relaxed), 0);
+
+    // Cache must NOT have been partially populated: a fresh rename rewrites all 4 notes.
+    fs.armed.store(false, Ordering::Relaxed);
+    let got = rename(&ws, "/v/target.md", "/v/moved.md");
+    let edited: Vec<PathBuf> = got.into_iter().map(|(path, _)| path).collect();
+    assert_eq!(edited, ["/v/a.md", "/v/b.md", "/v/c.md", "/v/d.md"].map(p));
+}
