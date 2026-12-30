@@ -1,5 +1,6 @@
 //! The public document model: what `parse` returns.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -73,11 +74,15 @@ pub struct Document {
     pub(crate) line_index: OnceLock<LineIndex>,
     /// Fields of `frontmatter`, read again from the source on first use.
     pub(crate) frontmatter_fields: OnceLock<Box<[Field]>>,
+    /// Lazily built heading lookup tables (`slug`, `id`, `custom_id`).
+    pub(crate) heading_index: OnceLock<Box<HeadingIndex>>,
+    /// Lazily built set of Obsidian `^id` block ids ending lines.
+    pub(crate) block_ids: OnceLock<Box<BlockIdIndex>>,
     pub(crate) lossy: bool,
 }
 
 impl PartialEq for Document {
-    /// Ignores the lazily built line index and frontmatter fields.
+    /// Ignores the lazily built indexes and frontmatter fields.
     fn eq(&self, other: &Self) -> bool {
         self.source == other.source
             && self.dialect == other.dialect
@@ -156,9 +161,84 @@ impl Document {
         self.line_index.get_or_init(|| LineIndex::new(&self.source))
     }
 
+    /// Heading lookup tables over the document's headings, built on first use.
+    pub fn heading_index(&self) -> &HeadingIndex {
+        self.heading_index
+            .get_or_init(|| Box::new(HeadingIndex::build(self)))
+    }
+
+    /// Whether `id` appears as a `^id` token at the end of some line (after
+    /// trimming trailing Unicode whitespace). Built on first use.
+    pub fn has_block_id(&self, id: &str) -> bool {
+        self.block_ids
+            .get_or_init(|| {
+                let mut set: HashSet<Box<str>> = HashSet::new();
+                for line in self.source.lines() {
+                    if let Some(tok) = line
+                        .split_whitespace()
+                        .next_back()
+                        .and_then(|t| t.strip_prefix('^'))
+                        && !set.contains(tok)
+                    {
+                        set.insert(Box::from(tok));
+                    }
+                }
+                Box::new(BlockIdIndex(set))
+            })
+            .0
+            .contains(id)
+    }
+
     /// True when the bytes were not valid UTF-8 and had to be replaced.
     pub fn is_lossy(&self) -> bool {
         self.lossy
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BlockIdIndex(HashSet<Box<str>>);
+
+/// Lazily built lookup tables for a [`Document`]'s headings, mapping slugs
+/// and explicit ids (`{#id}`, `:ID:`, `:CUSTOM_ID:`) to the first matching
+/// heading's index in [`Document::headings`] order.
+#[derive(Debug, Clone)]
+pub struct HeadingIndex {
+    by_slug: HashMap<Box<str>, usize>,
+    by_id: HashMap<Box<str>, usize>,
+}
+
+impl HeadingIndex {
+    fn build(doc: &Document) -> Self {
+        let mut by_slug: HashMap<Box<str>, usize> = HashMap::new();
+        let mut by_id: HashMap<Box<str>, usize> = HashMap::new();
+        for (idx, h) in doc.headings().enumerate() {
+            if !by_slug.contains_key(&*h.slug) {
+                by_slug.insert(h.slug.clone(), idx);
+            }
+            if let Some(id) = h.id()
+                && !by_id.contains_key(id)
+            {
+                by_id.insert(Box::from(id), idx);
+            }
+            if let Some(cid) = h.custom_id()
+                && !by_id.contains_key(cid)
+            {
+                by_id.insert(Box::from(cid), idx);
+            }
+        }
+        HeadingIndex { by_slug, by_id }
+    }
+
+    /// Index (in [`Document::headings`] order) of the first heading with
+    /// slug `slug`.
+    pub fn by_slug(&self, slug: &str) -> Option<usize> {
+        self.by_slug.get(slug).copied()
+    }
+
+    /// Index (in [`Document::headings`] order) of the first heading whose
+    /// `id()` or `custom_id()` equals `id`.
+    pub fn by_id(&self, id: &str) -> Option<usize> {
+        self.by_id.get(id).copied()
     }
 }
 

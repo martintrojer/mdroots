@@ -44,6 +44,8 @@ pub(crate) fn parse_document(mut src: String, opts: &ParseOptions) -> Document {
         frontmatter: fm,
         line_index: OnceLock::new(),
         frontmatter_fields: OnceLock::new(),
+        heading_index: OnceLock::new(),
+        block_ids: OnceLock::new(),
         lossy: false,
     }
 }

@@ -288,6 +288,23 @@ fn tildes_in_links_are_not_code() {
 }
 
 #[test]
+fn multiple_links_in_one_code_span_and_between_code_spans() {
+    let doc = org("[[before]] =[[in1]] [[in2]]= [[between]] ~[[in3]] [[in4]]~ [[after]]\n");
+    let prose: Vec<&str> = doc
+        .links()
+        .filter(|l| l.context == Context::Prose)
+        .map(|l| l.target().raw())
+        .collect();
+    assert_eq!(prose, ["before", "between", "after"]);
+    let inline_code: Vec<&str> = doc
+        .links()
+        .filter(|l| l.context == Context::InlineCode)
+        .map(|l| l.target().raw())
+        .collect();
+    assert_eq!(inline_code, ["in1", "in2", "in3", "in4"]);
+}
+
+#[test]
 fn detect_dialect() {
     assert_eq!(Dialect::detect_from_path(Path::new("a.org")), Dialect::Org);
     assert_eq!(

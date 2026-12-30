@@ -12,8 +12,8 @@ use mdroots_resolve::keys::{KeyKind, KeyLookup, ResolveStep, doc_keys};
 use mdroots_resolve::ladder::{LinkStatus, Resolution, ResolveCtx, resolve};
 use mdroots_resolve::normalize::percent_decode;
 use mdroots_syntax::{
-    Anchor, Confidence, Context, Dialect, Document, Link, LinkKind, ParseOptions, TagSyntax,
-    parse_bytes, parse_with, slug,
+    Anchor, Confidence, Context, Dialect, Document, Element, Link, LinkKind, ParseOptions,
+    TagSyntax, parse_bytes, parse_with, slug,
 };
 
 use crate::cancel::Cancel;
@@ -105,7 +105,7 @@ pub enum AnchorStatus {
 }
 
 /// A link that reaches a note: (source note, index of the link in the
-/// source's [`Document::links`]).
+/// source's [`Document::elements`]).
 type Backlink = (NoteId, usize);
 
 /// Target note -> the links that reach it, sorted by source path, then
@@ -622,9 +622,12 @@ impl MemStore {
             .and_then(|&id| index.by_target.get(id as usize));
         refs.into_iter()
             .flatten()
-            .filter_map(|&(from, i)| {
+            .filter_map(|&(from, elem_idx)| {
                 let slot = self.slot(from);
-                let l = slot.entry.current()?.links().nth(i)?;
+                let l = match slot.entry.current()?.elements().get(elem_idx)? {
+                    Element::Link(l) => l,
+                    _ => return None,
+                };
                 Some((slot.path.to_string(), l.clone()))
             })
             .collect()
@@ -714,13 +717,19 @@ impl MemStore {
     }
 
     /// Counted Resolved/Ambiguous outgoing backlink edges of `id` at `rel`,
-    /// sorted by `(target_id, link_index)`.
+    /// sorted by `(target_id, elem_idx)`.
     fn note_backlink_edges(&self, rel: &str, id: NoteId) -> Vec<(NoteId, usize)> {
         let Some(doc) = self.slot(id).entry.current() else {
             return Vec::new();
         };
         let mut edges = Vec::new();
-        for (i, l) in doc.links().enumerate().filter(|(_, l)| counts(l)) {
+        for (elem_idx, elem) in doc.elements().iter().enumerate() {
+            let Element::Link(l) = elem else {
+                continue;
+            };
+            if !counts(l) {
+                continue;
+            }
             let r = self.resolve_link(rel, l, false);
             if !matches!(r.status, LinkStatus::Resolved | LinkStatus::Ambiguous) {
                 continue;
@@ -732,7 +741,7 @@ impl MemStore {
                 let to = self.paths.get(t.as_str());
                 debug_assert!(to.is_some(), "backlink target {t} is not indexed");
                 if let Some(&to) = to {
-                    edges.push((to, i));
+                    edges.push((to, elem_idx));
                 }
             }
         }
@@ -753,7 +762,11 @@ impl MemStore {
                 continue;
             };
             let out_targets = &mut out.outgoing[id as usize];
-            for (i, l) in doc.links().enumerate().filter(|(_, l)| counts(l)) {
+            for (elem_idx, elem) in doc.elements().iter().enumerate() {
+                let Element::Link(l) = elem else { continue };
+                if !counts(l) {
+                    continue;
+                }
                 let r = self.resolve_link(from, l, false);
                 if !matches!(r.status, LinkStatus::Resolved | LinkStatus::Ambiguous) {
                     continue;
@@ -765,7 +778,7 @@ impl MemStore {
                     let to = self.paths.get(t.as_str());
                     debug_assert!(to.is_some(), "backlink target {t} is not indexed");
                     if let Some(&to) = to {
-                        out.by_target[to as usize].push((id, i));
+                        out.by_target[to as usize].push((id, elem_idx));
                         out_targets.push(to);
                     }
                 }
@@ -789,7 +802,7 @@ impl MemStore {
         };
         let found = match anchor {
             Anchor::Heading(_) | Anchor::CustomId(_) => heading_index(doc, anchor).is_some(),
-            Anchor::Block(b) => has_block_id(doc.source(), b),
+            Anchor::Block(b) => doc.has_block_id(b),
             _ => return AnchorStatus::NotChecked,
         };
         match found {
@@ -992,29 +1005,27 @@ pub fn heading_index(doc: &Document, anchor: &Anchor) -> Option<usize> {
         Anchor::CustomId(a) => (a, false),
         _ => return None,
     };
+    let idx = doc.heading_index();
     let dec = percent_decode(a);
-    let forms: Vec<&str> = match dec == *a {
-        true => vec![a],
-        false => vec![a, &dec],
+    let forms = [a.as_str(), dec.as_str()];
+    let forms = if dec == *a { &forms[..1] } else { &forms[..] };
+    let mut best: Option<usize> = None;
+    let mut consider = |cand: Option<usize>| {
+        if let Some(i) = cand {
+            best = Some(best.map_or(i, |b| b.min(i)));
+        }
     };
-    doc.headings().position(|h| {
-        forms.iter().any(|s| {
-            (by_slug && (*h.slug == **s || slug::github(s) == *h.slug))
-                || h.id() == Some(*s)
-                || h.custom_id() == Some(*s)
-        })
-    })
-}
-
-/// `^id` as the last whitespace-separated token of some line.
-fn has_block_id(src: &str, id: &str) -> bool {
-    let token = format!("^{id}");
-    src.lines().any(|line| {
-        line.trim_end()
-            .rsplit(char::is_whitespace)
-            .next()
-            .is_some_and(|t| t == token)
-    })
+    for &s in forms {
+        if by_slug {
+            consider(idx.by_slug(s));
+            let g = slug::github(s);
+            if g != s {
+                consider(idx.by_slug(&g));
+            }
+        }
+        consider(idx.by_id(s));
+    }
+    best
 }
 
 impl KeyLookup for MemStore {

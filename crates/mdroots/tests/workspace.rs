@@ -520,6 +520,39 @@ fn backlinks_with_titles_and_lines() {
 }
 
 #[test]
+fn backlinks_from_titleless_note_cache_stem_title() {
+    let (_tmp, root, ws) = temp_repo(&[
+        ("target.md", "# Target\n"),
+        (
+            "no-title.md",
+            "## Sub1\n[[target]]\n## Sub2\n[[target]]\n[[target]]\n",
+        ),
+        ("titled.md", "# Titled\n[[target]]\n[[target]]\n"),
+    ]);
+    let back = ws.backlinks(&root.join("target.md")).unwrap();
+    let got: Vec<(&str, &str, u32)> = back
+        .iter()
+        .map(|b| {
+            (
+                b.from.file_name().unwrap().to_str().unwrap(),
+                b.from_title.as_str(),
+                b.line,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("no-title.md", "no-title", 1),
+            ("no-title.md", "no-title", 3),
+            ("no-title.md", "no-title", 4),
+            ("titled.md", "Titled", 1),
+            ("titled.md", "Titled", 2),
+        ]
+    );
+}
+
+#[test]
 fn notes_and_tags() {
     let ws = vault();
     let notes = ws.notes();

@@ -1190,3 +1190,112 @@ fn partial_cache_population_matches_fresh_store() {
     assert_eq!(store.vote(), fresh.vote());
     assert_eq!(all_backlinks(&store), all_backlinks(&fresh));
 }
+
+#[test]
+fn heading_index_precedence_and_edge_cases() {
+    use mdroots_core::memstore::heading_index;
+    use mdroots_syntax::{Dialect, parse};
+
+    // `# X {#b}` (idx 0, id "b") then `# B` (idx 1, slug "b"): `#b` must return 0.
+    let doc = parse("# X {#b}\n# B\n", Dialect::Markdown);
+    assert_eq!(heading_index(&doc, &Anchor::Heading("b".into())), Some(0));
+    // CustomId matches id/custom_id, never a slug.
+    assert_eq!(heading_index(&doc, &Anchor::CustomId("b".into())), Some(0));
+    let slug_only = parse("# B\n", Dialect::Markdown);
+    assert_eq!(
+        heading_index(&slug_only, &Anchor::CustomId("b".into())),
+        None
+    );
+
+    // `# a b` (idx 0, slug "a-b") then `# a20b` (idx 1, slug "a20b"):
+    // `#a%20b` must return 0 (decoded form matches earlier heading than raw slug).
+    let doc = parse("# a b\n# a20b\n", Dialect::Markdown);
+    assert_eq!(
+        heading_index(&doc, &Anchor::Heading("a%20b".into())),
+        Some(0)
+    );
+
+    // Empty slug (`# !!!` has slug `""`) is NOT skipped.
+    let doc = parse("# !!!\n# Next\n", Dialect::Markdown);
+    assert_eq!(heading_index(&doc, &Anchor::Heading("".into())), Some(0));
+    assert_eq!(heading_index(&doc, &Anchor::Heading("!!!".into())), Some(0));
+
+    // Org `:ID:` and `:CUSTOM_ID:` share `by_id` with first heading winning.
+    let org = parse(
+        "* One\n:PROPERTIES:\n:CUSTOM_ID: dup\n:END:\n* Two\n:PROPERTIES:\n:ID: dup\n:END:\n* SlugOnly\n",
+        Dialect::Org,
+    );
+    assert_eq!(
+        heading_index(&org, &Anchor::CustomId("dup".into())),
+        Some(0)
+    );
+    assert_eq!(
+        heading_index(&org, &Anchor::CustomId("slugonly".into())),
+        None
+    );
+}
+
+#[test]
+fn block_id_edge_cases() {
+    let fs = MemFs::new().with_file(
+        "/doc.md",
+        concat!(
+            "---\nkey: val ^fm-id\n---\n",
+            "bare ^\n",
+            "double ^^a\n",
+            "glued foo^a\n",
+            "nbsp\u{00a0}^uni\u{3000}\n",
+            "case ^MyBlock\n",
+            "```\ncode ^in-code\n```\n",
+        ),
+    );
+    let s = mem(fs);
+    assert_eq!(
+        s.check_anchor("doc.md", &Anchor::Block("".into())),
+        AnchorStatus::Found
+    );
+    assert_eq!(
+        s.check_anchor("doc.md", &Anchor::Block("^a".into())),
+        AnchorStatus::Found
+    );
+    assert_eq!(
+        s.check_anchor("doc.md", &Anchor::Block("a".into())),
+        AnchorStatus::Missing
+    );
+    assert_eq!(
+        s.check_anchor("doc.md", &Anchor::Block("uni".into())),
+        AnchorStatus::Found
+    );
+    assert_eq!(
+        s.check_anchor("doc.md", &Anchor::Block("MyBlock".into())),
+        AnchorStatus::Found
+    );
+    assert_eq!(
+        s.check_anchor("doc.md", &Anchor::Block("myblock".into())),
+        AnchorStatus::Missing
+    );
+    assert_eq!(
+        s.check_anchor("doc.md", &Anchor::Block("fm-id".into())),
+        AnchorStatus::Found
+    );
+    assert_eq!(
+        s.check_anchor("doc.md", &Anchor::Block("in-code".into())),
+        AnchorStatus::Found
+    );
+}
+
+#[test]
+fn backlinks_direct_elem_idx_with_interleaved_elements() {
+    let fs = MemFs::new()
+        .with_file("/target.md", "# Target\n")
+        .with_file(
+            "/src.md",
+            "## H2\n#tag1 [[target]] #tag2\n## H2b\n[ref][r] [[target#target]]\n\n[r]: target.md\n",
+        );
+    let s = mem(fs);
+    let bl = s.backlinks("target.md");
+    assert_eq!(bl.len(), 4);
+    assert!(bl.iter().all(|(from, _)| from == "src.md"));
+    let raws: Vec<&str> = bl.iter().map(|(_, l)| l.target().raw()).collect();
+    assert_eq!(raws, ["target", "target.md", "target#target", "target.md"]);
+}

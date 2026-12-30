@@ -1092,22 +1092,38 @@ impl Workspace {
         if store.document(&rel).is_none() {
             return Ok(Vec::new());
         }
+        let mut cached = None;
         Ok(store
             .backlinks(&rel)
             .into_iter()
-            .filter_map(|(from, l)| self.backlink(&store, from, &l))
+            .filter_map(|(from, l)| self.backlink(&store, from, &l, &mut cached))
             .collect())
     }
 
-    /// `l`, a link in `from` (root-relative), as a [`Backlink`].
-    pub(crate) fn backlink(&self, store: &MemStore, from: String, l: &Link) -> Option<Backlink> {
+    /// `l`, a link in `from` (root-relative), as a [`Backlink`], reusing
+    /// `cached` `(from, title)` across consecutive links from the same note.
+    pub(crate) fn backlink(
+        &self,
+        store: &MemStore,
+        from: String,
+        l: &Link,
+        cached: &mut Option<(String, String)>,
+    ) -> Option<Backlink> {
         let doc = store.document(&from)?;
         let (line, _) =
             doc.line_index()
                 .line_col(doc.source(), l.range.start, PositionEncoding::Utf8);
+        let from_title = match cached {
+            Some((prev, t)) if *prev == from => t.clone(),
+            _ => {
+                let t = title(&from, doc);
+                *cached = Some((from.clone(), t.clone()));
+                t
+            }
+        };
         Some(Backlink {
             from: self.abs(&from),
-            from_title: title(&from, doc),
+            from_title,
             range: l.range.clone(),
             line,
             in_code: matches!(l.context, Context::CodeBlock | Context::InlineCode),
