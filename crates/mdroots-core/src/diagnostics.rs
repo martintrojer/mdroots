@@ -131,6 +131,21 @@ impl DiagnosticPolicy {
         out
     }
 
+    /// Diagnostic for a single link in `root_rel`, using the same rules as
+    /// [`diagnostics`](Self::diagnostics). `None` for non-diagnosable links.
+    pub fn diagnostic_for_link(
+        &self,
+        store: &MemStore,
+        root_rel: &str,
+        l: &Link,
+    ) -> Option<Diagnostic> {
+        if !diagnosable(l) {
+            return None;
+        }
+        let r = store.resolve_link(root_rel, l, false);
+        self.link_diagnostic(store, l, r)
+    }
+
     fn link_diagnostic(&self, store: &MemStore, l: &Link, r: Resolution) -> Option<Diagnostic> {
         let diag = |severity, code, message, related| Diagnostic {
             range: l.range.clone(),

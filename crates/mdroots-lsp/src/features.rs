@@ -803,7 +803,13 @@ pub(crate) fn lsp_edit(
     enc: PositionEncoding,
     e: &mdroots::WorkspaceEdit,
 ) -> Option<lsp_types::WorkspaceEdit> {
-    let mut texts = Texts::new(ws, enc);
+    lsp_edit_with(&mut Texts::new(ws, enc), e)
+}
+
+fn lsp_edit_with(
+    texts: &mut Texts<'_>,
+    e: &mdroots::WorkspaceEdit,
+) -> Option<lsp_types::WorkspaceEdit> {
     let mut ops = Vec::new();
     let unversioned = |uri| OptionalVersionedTextDocumentIdentifier { uri, version: None };
     for (path, content) in &e.create {
@@ -961,6 +967,7 @@ pub(crate) fn code_actions(
         .any(|k| wants(only, k));
     if fixes {
         let root = c.ws.root().path;
+        let mut texts = Texts::new(c.ws, c.enc);
         for f in c.ws.fixes(&c.path, start..end, cancel)? {
             let (kind, diagnostics) = match &f.kind {
                 FixKind::QuickFix(d) => {
@@ -976,7 +983,7 @@ pub(crate) fn code_actions(
             if !wants(only, &kind) {
                 continue;
             }
-            let Some(edit) = lsp_edit(c.ws, c.enc, &f.edit) else {
+            let Some(edit) = lsp_edit_with(&mut texts, &f.edit) else {
                 continue;
             };
             out.push(CodeAction {
