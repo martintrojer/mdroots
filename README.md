@@ -35,22 +35,24 @@ relative paths, in one notebook if you mix them.
 
 ## Compared with zk and marksman
 
-Time from server start, synthetic notebooks, median of 5 runs on a Linux
-x86_64 VM ([method, caveats and how to reproduce](docs/research/benchmark.md)):
+Time from server start, synthetic notebooks, median of 5 runs on Linux
+x86_64 ([method, caveats and how to reproduce](docs/research/benchmark.md)):
 
 | 10,000 notes | mdroots (warm cache) | mdroots (cold) | zk (indexed) | marksman |
 |---|---|---|---|---|
-| first answer (go to definition) | 3 ms | 5 ms | 339 ms | 5.4 s |
-| full note completion | 546 ms | 846 ms | 480 ms | 5.4 s |
-| broken-link diagnostic | 490 ms | 791 ms | 348 ms | 6.2 s |
-| memory (peak RSS) | 58 MB | 58 MB | 74 MB | 336 MB |
+| first answer (go to definition) | 3 ms | 22 ms | 339 ms | 5.4 s |
+| full note completion | 309 ms | 573 ms | 480 ms | 5.4 s |
+| broken-link diagnostic | 307 ms | 571 ms | 348 ms | 6.2 s |
+| memory (peak RSS) | 63 MB | 63 MB | 74 MB | 336 MB |
 | setup | none | none | `zk index`: 77 s | none |
 
-zk answers notebook-wide questions fastest once `zk index` has run; mdroots
-needs no index step, answers the open note first, and uses less memory. At
-1,000 notes: 15 MB vs 35 MB for zk and 122 MB for marksman. Numbers are from
-0.4.1; an earlier macOS run measured `phys_footprint`
-([memory](docs/research/benchmark.md#memory)).
+mdroots needs no index step, answers the open note first, and uses less
+memory than zk and marksman (at 1,000 notes: 16 MB vs 35 MB for zk and
+122 MB for marksman). mdroots numbers are from commit `a5b1da5`
+(post-0.4.2) on a Linux x86_64 desktop (Ryzen 7 5700X3D); zk and marksman
+columns are carried forward from the 0.4.1 Linux x86_64 VM run, so
+cross-tool timings are approximate. An earlier macOS run measured
+`phys_footprint` ([memory](docs/research/benchmark.md#memory)).
 
 ## What it is not
 
