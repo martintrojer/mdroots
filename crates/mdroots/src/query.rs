@@ -31,7 +31,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mdroots_core::memstore::counts;
 use mdroots_core::{Cancel, ErrorKind};
 use mdroots_resolve::ladder::LinkStatus;
+use mdroots_syntax::Document;
 
+use crate::workspace::{fm_created, slash, tag_names, title};
 use crate::{Error, Freshness, NoteSummary, Workspace};
 
 // ---------------------------------------------------------------------------
@@ -48,7 +50,10 @@ pub struct TagExpr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Node {
     /// A lowercase glob pattern.
-    Tag(String),
+    Tag {
+        pat: String,
+        has_glob: bool,
+    },
     Not(Box<Node>),
     And(Vec<Node>),
     Or(Vec<Node>),
@@ -73,17 +78,43 @@ impl TagExpr {
 
     /// Whether a note with `tags` matches.
     pub fn matches(&self, tags: &[String]) -> bool {
-        let lower: Vec<String> = tags.iter().map(|t| t.to_lowercase()).collect();
-        eval(&self.root, &lower)
+        eval(&self.root, &|pat, has_glob| {
+            tags.iter().any(|t| tag_matches(pat, has_glob, t))
+        })
+    }
+
+    /// Whether `doc` matches, evaluating directly against `doc.tags()`.
+    fn matches_doc(&self, doc: &Document) -> bool {
+        eval(&self.root, &|pat, has_glob| {
+            doc.tags().any(|t| tag_matches(pat, has_glob, &t.name))
+        })
     }
 }
 
-fn eval(n: &Node, tags: &[String]) -> bool {
+fn eval(n: &Node, has_tag: &impl Fn(&str, bool) -> bool) -> bool {
     match n {
-        Node::Tag(g) => tags.iter().any(|t| glob(g, t)),
-        Node::Not(x) => !eval(x, tags),
-        Node::And(xs) => xs.iter().all(|x| eval(x, tags)),
-        Node::Or(xs) => xs.iter().any(|x| eval(x, tags)),
+        Node::Tag { pat, has_glob } => has_tag(pat, *has_glob),
+        Node::Not(x) => !eval(x, has_tag),
+        Node::And(xs) => xs.iter().all(|x| eval(x, has_tag)),
+        Node::Or(xs) => xs.iter().any(|x| eval(x, has_tag)),
+    }
+}
+
+/// Case-insensitive match of already-lowercased `pat` against raw tag `text`.
+/// ASCII tags take a zero-allocation fast path; non-ASCII uses exact
+/// `str::to_lowercase()` so context-dependent mappings (e.g. Greek final
+/// sigma) match identically.
+fn tag_matches(pat: &str, has_glob: bool, text: &str) -> bool {
+    if !has_glob {
+        if text.is_ascii() {
+            pat.eq_ignore_ascii_case(text)
+        } else {
+            text.to_lowercase() == pat
+        }
+    } else if text.is_ascii() && pat.is_ascii() {
+        glob_ascii(pat.as_bytes(), text.as_bytes())
+    } else {
+        glob(pat, &text.to_lowercase())
     }
 }
 
@@ -238,7 +269,8 @@ impl Parser<'_> {
             .last()
             .filter(|(_, t)| matches!(t, Tok::Name(_)))
             .map(|(c, _)| *c);
-        let bare = bare_not && matches!(&x, Node::Not(inner) if matches!(**inner, Node::Tag(_)));
+        let bare =
+            bare_not && matches!(&x, Node::Not(inner) if matches!(**inner, Node::Tag { .. }));
         Ok((if bare { tag_col } else { None }, x))
     }
 
@@ -253,9 +285,10 @@ impl Parser<'_> {
         let col = self.col();
         match self.peek() {
             Some((_, Tok::Name(n))) if !n.is_empty() => {
-                let n = n.to_lowercase();
+                let pat = n.to_lowercase();
+                let has_glob = pat.contains(['*', '?']);
                 self.i += 1;
-                Ok(Node::Tag(n))
+                Ok(Node::Tag { pat, has_glob })
             }
             Some((_, Tok::Open)) => {
                 self.i += 1;
@@ -268,6 +301,34 @@ impl Parser<'_> {
             _ => Err(format!("column {col}: expected a tag")),
         }
     }
+}
+
+/// Whether ASCII `text` (compared lowercase) matches lowercase ASCII `pat`
+/// (`*` any run, `?` one byte).
+fn glob_ascii(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < text.len() {
+        match pat.get(pi) {
+            Some(b'*') => {
+                star = Some((pi, ti));
+                pi += 1;
+            }
+            Some(&c) if c == b'?' || c == text[ti].to_ascii_lowercase() => {
+                pi += 1;
+                ti += 1;
+            }
+            _ => match star {
+                Some((sp, st)) => {
+                    pi = sp + 1;
+                    ti = st + 1;
+                    star = Some((sp, st + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    pat[pi..].iter().all(|&c| c == b'*')
 }
 
 /// Whether `text` matches `pat` (`*` any run, `?` one character).
@@ -399,48 +460,38 @@ impl Workspace {
         }
         let include = self.prefixes(&q.paths);
         let exclude = self.prefixes(&q.exclude);
-        let matched = match &q.matching {
-            Some(m) => Some(self.matching_paths(m, &Cancel::new())?),
-            None => None,
-        };
-        let orphans = match q.orphan {
-            true => Some(paths_of(self.orphans()?)),
-            false => None,
-        };
-        let missing = match q.missing_backlink {
-            true => Some(
-                self.missing_backlinks()?
-                    .into_iter()
-                    .map(|(_, to)| to)
-                    .collect::<BTreeSet<_>>(),
-            ),
-            false => None,
-        };
-        let link_to = match q.link_to.is_empty() {
-            true => None,
-            false => Some(self.linking_to(&q.link_to)?),
-        };
-        let linked_by = match q.linked_by.is_empty() {
-            true => None,
-            false => Some(self.linked_from(&q.linked_by)?),
-        };
-        let related = match q.related.is_empty() {
-            true => None,
-            false => {
-                let mut all: Option<BTreeSet<PathBuf>> = None;
-                for p in &q.related {
-                    let set: BTreeSet<PathBuf> =
-                        self.related(p)?.into_iter().map(|(n, _)| n.path).collect();
-                    all = Some(match all {
-                        Some(a) => a.intersection(&set).cloned().collect(),
-                        None => set,
-                    });
-                }
-                all
-            }
-        };
-        let within =
-            |set: &Option<BTreeSet<PathBuf>>, p: &Path| set.as_ref().is_none_or(|s| s.contains(p));
+        // Precompute candidate rel sets BEFORE acquiring the store read guard
+        // (matching_paths and graph helpers take locks of their own). All
+        // validation runs even when `q.limit == Some(0)`.
+        let mut sets: Vec<BTreeSet<String>> = Vec::new();
+        if let Some(m) = &q.matching {
+            sets.push(self.matching_rels(m)?);
+        }
+        if q.orphan {
+            sets.push(self.orphan_rels()?);
+        }
+        if q.missing_backlink {
+            sets.push(self.missing_backlink_target_rels()?);
+        }
+        if !q.link_to.is_empty() {
+            sets.push(self.linking_to_rels(&q.link_to)?);
+        }
+        if !q.linked_by.is_empty() {
+            sets.push(self.linked_from_rels(&q.linked_by)?);
+        }
+        if !q.related.is_empty() {
+            sets.push(self.related_rels(&q.related)?);
+        }
+
+        if q.limit == Some(0) {
+            return Ok(Vec::new());
+        }
+
+        // Pick the smallest precomputed set as the primary candidate source.
+        sets.sort_by_key(BTreeSet::len);
+        if sets.first().is_some_and(BTreeSet::is_empty) {
+            return Ok(Vec::new());
+        }
         let in_range =
             |t: Option<SystemTime>, after: Option<SystemTime>, before: Option<SystemTime>| {
                 if after.is_none() && before.is_none() {
@@ -449,46 +500,143 @@ impl Workspace {
                 t.is_some_and(|t| after.is_none_or(|a| t >= a) && before.is_none_or(|b| t < b))
             };
 
-        let mut rows: Vec<(NoteSummary, Option<SystemTime>)> = Vec::new();
-        for n in self.notes() {
-            let p = n.path.as_path();
-            if (!include.is_empty() && !include.iter().any(|i| p.starts_with(i)))
-                || exclude.iter().any(|x| p.starts_with(x))
-                || (q.tagless && !n.tags.is_empty())
-                || !q.tag.iter().all(|e| e.matches(&n.tags))
-                || !within(&matched, p)
-                || !within(&orphans, p)
-                || !within(&missing, p)
-                || !within(&link_to, p)
-                || !within(&linked_by, p)
-                || !within(&related, p)
-                || !in_range(n.modified, q.modified_after, q.modified_before)
-            {
-                continue;
-            }
-            let created = n.created;
-            if !in_range(created, q.created_after, q.created_before) {
-                continue;
-            }
-            rows.push((n, created));
+        let (key, asc) = q.sort.unwrap_or((SortKey::Title, true));
+        let need_modified =
+            q.modified_after.is_some() || q.modified_before.is_some() || key == SortKey::Modified;
+        let need_created =
+            q.created_after.is_some() || q.created_before.is_some() || key == SortKey::Created;
+        let need_title_for_sort = key != SortKey::Path;
+
+        struct Candidate<'a> {
+            rel: &'a str,
+            path: Option<PathBuf>,
+            title: String,
+            title_lower: String,
+            created: Option<Option<SystemTime>>,
+            modified: Option<Option<SystemTime>>,
         }
 
-        let (key, asc) = q.sort.unwrap_or((SortKey::Title, true));
-        rows.sort_by(|(a, ac), (b, bc)| {
+        let store = self.store();
+        let mut rows: Vec<Candidate<'_>> = Vec::new();
+        let (first, rest) = match sets.split_first() {
+            Some((first, rest)) => (Some(first), rest),
+            None => (None, &[][..]),
+        };
+        let iter: Box<dyn Iterator<Item = &str>> = match first {
+            Some(first) => Box::new(first.iter().map(String::as_str)),
+            None => Box::new(store.files()),
+        };
+        for rel in iter {
+            if !rest.iter().all(|s| s.contains(rel)) {
+                continue;
+            }
+            let Some(doc) = store.document(rel) else {
+                continue;
+            };
+            if q.tagless && doc.tags().next().is_some() {
+                continue;
+            }
+            let mut path = None;
+            if !include.is_empty() || !exclude.is_empty() {
+                let p = self.abs(rel);
+                if (!include.is_empty() && !include.iter().any(|i| p.starts_with(i)))
+                    || exclude.iter().any(|x| p.starts_with(x))
+                {
+                    continue;
+                }
+                path = Some(p);
+            }
+            if !q.tag.iter().all(|e| e.matches_doc(doc)) {
+                continue;
+            }
+            let modified = if need_modified {
+                let p = path.get_or_insert_with(|| self.abs(rel));
+                let m = self.modified(p);
+                if !in_range(m, q.modified_after, q.modified_before) {
+                    continue;
+                }
+                Some(m)
+            } else {
+                None
+            };
+            let created = if need_created {
+                let c = fm_created(doc).or_else(|| {
+                    let p = path.get_or_insert_with(|| self.abs(rel));
+                    self.fs().created(p)
+                });
+                if !in_range(c, q.created_after, q.created_before) {
+                    continue;
+                }
+                Some(c)
+            } else {
+                None
+            };
+            let (t, t_lower) = if need_title_for_sort {
+                let t = title(rel, doc);
+                let tl = t.to_lowercase();
+                (t, tl)
+            } else {
+                (String::new(), String::new())
+            };
+            rows.push(Candidate {
+                rel,
+                path,
+                title: t,
+                title_lower: t_lower,
+                created,
+                modified,
+            });
+        }
+
+        let by_title = |a: &Candidate<'_>, b: &Candidate<'_>| {
+            a.title_lower
+                .cmp(&b.title_lower)
+                .then_with(|| a.title.cmp(&b.title))
+        };
+        let cmp = |a: &Candidate<'_>, b: &Candidate<'_>| {
             let primary = match key {
                 SortKey::Title => directed(by_title(a, b), asc),
-                SortKey::Path => directed(a.path.cmp(&b.path), asc),
-                SortKey::Created => by_time(*ac, *bc, asc),
-                SortKey::Modified => by_time(a.modified, b.modified, asc),
+                SortKey::Path => directed(Path::new(a.rel).cmp(Path::new(b.rel)), asc),
+                SortKey::Created => by_time(a.created.flatten(), b.created.flatten(), asc),
+                SortKey::Modified => by_time(a.modified.flatten(), b.modified.flatten(), asc),
             };
             primary
                 .then_with(|| by_title(a, b))
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        let mut out: Vec<NoteSummary> = rows.into_iter().map(|(n, _)| n).collect();
-        if let Some(l) = q.limit {
-            out.truncate(l);
+                .then_with(|| Path::new(a.rel).cmp(Path::new(b.rel)))
+        };
+
+        match q.limit {
+            Some(l) if l < rows.len() => {
+                rows.select_nth_unstable_by(l, cmp);
+                rows.truncate(l);
+                rows.sort_unstable_by(cmp);
+            }
+            _ => rows.sort_unstable_by(cmp),
         }
+
+        let out: Vec<NoteSummary> = rows
+            .into_iter()
+            .filter_map(|c| {
+                let doc = store.document(c.rel)?;
+                let path = c.path.unwrap_or_else(|| self.abs(c.rel));
+                let modified = c.modified.unwrap_or_else(|| self.modified(&path));
+                let created = c
+                    .created
+                    .unwrap_or_else(|| fm_created(doc).or_else(|| self.fs().created(&path)));
+                let title = if need_title_for_sort {
+                    c.title
+                } else {
+                    title(c.rel, doc)
+                };
+                Some(NoteSummary {
+                    modified,
+                    created,
+                    title,
+                    tags: tag_names(doc),
+                    path,
+                })
+            })
+            .collect();
         Ok(out)
     }
 
@@ -500,18 +648,28 @@ impl Workspace {
             .collect()
     }
 
-    /// Indexed notes with a counted link to every one of `targets`
-    /// (self-links excluded): repeated filters combine like the others.
-    fn linking_to(&self, targets: &[PathBuf]) -> Result<BTreeSet<PathBuf>, Error> {
-        let mut all: Option<BTreeSet<PathBuf>> = None;
+    fn matching_rels(&self, m: &str) -> Result<BTreeSet<String>, Error> {
+        let paths = self.matching_paths(m, &Cancel::new())?;
+        let root = self.root().path;
+        Ok(paths
+            .into_iter()
+            .filter_map(|p| p.strip_prefix(&root).ok().map(slash))
+            .collect())
+    }
+
+    /// Root-relative indexed notes with a counted link to every one of
+    /// `targets` (self-links excluded): repeated filters combine like the
+    /// others.
+    fn linking_to_rels(&self, targets: &[PathBuf]) -> Result<BTreeSet<String>, Error> {
+        let mut all: Option<BTreeSet<String>> = None;
         for t in targets {
             let rel = self.rel(t)?;
             let store = self.store();
-            let set: BTreeSet<PathBuf> = store
+            let set: BTreeSet<String> = store
                 .backlinks(&rel)
                 .into_iter()
-                .filter(|(from, _)| *from != rel)
-                .map(|(from, _)| self.abs(&from))
+                .filter(|(from, _)| *from != rel && store.document(from).is_some())
+                .map(|(from, _)| from)
                 .collect();
             all = Some(match all {
                 Some(a) => a.intersection(&set).cloned().collect(),
@@ -521,10 +679,11 @@ impl Workspace {
         Ok(all.unwrap_or_default())
     }
 
-    /// Indexed notes every one of `sources` links to with a counted link (every
-    /// candidate of an ambiguous link; self-links excluded).
-    fn linked_from(&self, sources: &[PathBuf]) -> Result<BTreeSet<PathBuf>, Error> {
-        let mut all: Option<BTreeSet<PathBuf>> = None;
+    /// Root-relative indexed notes every one of `sources` links to with a
+    /// counted link (every candidate of an ambiguous link; self-links
+    /// excluded).
+    fn linked_from_rels(&self, sources: &[PathBuf]) -> Result<BTreeSet<String>, Error> {
+        let mut all: Option<BTreeSet<String>> = None;
         for s in sources {
             let mut out = BTreeSet::new();
             let rel = self.rel(s)?;
@@ -536,7 +695,7 @@ impl Workspace {
                 }
                 for t in r.targets {
                     if t != rel && store.document(&t).is_some() {
-                        out.insert(self.abs(&t));
+                        out.insert(t);
                     }
                 }
             }
@@ -549,19 +708,8 @@ impl Workspace {
     }
 }
 
-fn paths_of(v: Vec<NoteSummary>) -> BTreeSet<PathBuf> {
-    v.into_iter().map(|n| n.path).collect()
-}
-
 fn directed(o: Ordering, asc: bool) -> Ordering {
     if asc { o } else { o.reverse() }
-}
-
-fn by_title(a: &NoteSummary, b: &NoteSummary) -> Ordering {
-    a.title
-        .to_lowercase()
-        .cmp(&b.title.to_lowercase())
-        .then_with(|| a.title.cmp(&b.title))
 }
 
 /// Unknown times last in either direction.

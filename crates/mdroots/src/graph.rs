@@ -97,6 +97,58 @@ impl Workspace {
         ))
     }
 
+    /// Root-relative paths of orphan notes (no other note links to them).
+    pub(crate) fn orphan_rels(&self) -> Result<BTreeSet<String>, Error> {
+        let g = self.graph()?;
+        Ok(g.inc
+            .into_iter()
+            .filter(|(_, from)| from.is_empty())
+            .map(|(n, _)| n)
+            .collect())
+    }
+
+    /// Root-relative paths of notes missing at least one backlink.
+    pub(crate) fn missing_backlink_target_rels(&self) -> Result<BTreeSet<String>, Error> {
+        let g = self.graph()?;
+        let mut out = BTreeSet::new();
+        for (a, outs) in &g.out {
+            for b in outs {
+                if !g.out.get(b).is_some_and(|back| back.contains(a)) {
+                    out.insert(b.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Root-relative paths of notes related to every path in `paths`.
+    pub(crate) fn related_rels(&self, paths: &[PathBuf]) -> Result<BTreeSet<String>, Error> {
+        let mut rels = Vec::with_capacity(paths.len());
+        for p in paths {
+            rels.push(self.rel(p)?);
+        }
+        let g = self.graph()?;
+        let mut all: Option<BTreeSet<String>> = None;
+        for rel in &rels {
+            let direct = g.neighbours(rel);
+            let mut set = BTreeSet::new();
+            for (first, second) in [(&g.out, &g.out), (&g.inc, &g.inc)] {
+                for k in first.get(rel).into_iter().flatten() {
+                    for m in second.get(k).into_iter().flatten() {
+                        if m != rel && !direct.contains(m.as_str()) {
+                            set.insert(m.clone());
+                        }
+                    }
+                }
+            }
+            all = Some(match all {
+                Some(a) => a.intersection(&set).cloned().collect(),
+                None => set,
+            });
+        }
+        Ok(all.unwrap_or_default())
+    }
+
     /// `(from, to)` pairs where `from` links to `to` but `to` does not link
     /// back, sorted by `from` then `to`.
     pub fn missing_backlinks(&self) -> Result<Vec<(PathBuf, PathBuf)>, Error> {

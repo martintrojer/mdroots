@@ -673,7 +673,147 @@ fn graph_filters_on_a_lazy_root_are_unsupported() {
         set(&mut q);
         let err = ws.query(&q).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Unsupported, "{q:?}");
+        // Even with limit = 0, validation still rejects graph filters on a lazy root.
+        q.limit = Some(0);
+        let err = ws.query(&q).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{q:?} with limit=0");
     }
+}
+
+#[test]
+fn path_sort_uses_component_order_with_limit() {
+    // Component order puts `a/z.md` before `a-b.md` (whereas byte order puts
+    // `-` (45) before `/` (47)).
+    let files = [
+        ("/v/.mdroots", ""),
+        ("/v/a-b.md", "# Same\n"),
+        ("/v/a/z.md", "# Same\n"),
+    ];
+    let mut fs = MemFs::new();
+    let mut probe = FakeProbe::new().home("/h");
+    for (path, text) in files {
+        fs = fs.with_file(path, text);
+        probe = probe.file(path, text);
+    }
+    let opts = Options::default()
+        .fs(Arc::new(fs))
+        .probe(Arc::new(probe))
+        .enumerator(Arc::new(NoEnumerator))
+        .index(IndexMode::Memory);
+    let ws = Workspace::open_for(Path::new("/v/a-b.md"), opts).unwrap();
+
+    let mut q = NoteQuery::default();
+    q.sort = Some((SortKey::Path, true));
+    q.limit = Some(1);
+    let got = ws.query(&q).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].path, p("/v/a/z.md"));
+
+    // Final tie-break under Title desc also uses component Path order ascending.
+    q.sort = Some((SortKey::Title, false));
+    q.limit = Some(1);
+    let got = ws.query(&q).unwrap();
+    assert_eq!(got[0].path, p("/v/a/z.md"));
+}
+
+#[test]
+fn desc_tie_breaks_stay_ascending_and_none_timestamps_sort_last() {
+    let files = [
+        ("/v/.mdroots", ""),
+        ("/v/z.md", "---\ntitle: Same\ndate: 2026-01-10\n---\n"),
+        ("/v/a.md", "---\ntitle: Same\ndate: 2026-01-10\n---\n"),
+        ("/v/b.md", "---\ntitle: Beta\ndate: 2026-01-10\n---\n"),
+        ("/v/none_b.md", "---\ntitle: Bravo\n---\n"),
+        ("/v/none_a.md", "---\ntitle: Alpha\n---\n"),
+    ];
+    let mut fs = MemFs::new();
+    let mut probe = FakeProbe::new().home("/h");
+    for (path, text) in files {
+        fs = fs.with_file(path, text);
+        probe = probe.file(path, text);
+    }
+    let opts = Options::default()
+        .fs(Arc::new(fs))
+        .probe(Arc::new(probe))
+        .enumerator(Arc::new(NoEnumerator))
+        .index(IndexMode::Memory);
+    let ws = Workspace::open_for(Path::new("/v/a.md"), opts).unwrap();
+
+    // Created DESC: dated notes tie on date -> title ASC (Beta, Same), then path ASC (a.md, z.md);
+    // None timestamps sort LAST in both ASC and DESC, also ordered by title ASC.
+    let mut q = NoteQuery::default();
+    q.sort = Some((SortKey::Created, false));
+    assert_eq!(
+        names(&ws, &q),
+        ["b.md", "a.md", "z.md", "none_a.md", "none_b.md"]
+    );
+    q.sort = Some((SortKey::Created, true));
+    assert_eq!(
+        names(&ws, &q),
+        ["b.md", "a.md", "z.md", "none_a.md", "none_b.md"]
+    );
+}
+
+#[test]
+fn non_ascii_greek_sigma_tag_case_folding() {
+    let files = [
+        ("/v/.mdroots", ""),
+        ("/v/upper.md", "---\ntags: [ΟΣ]\n---\n"),
+        ("/v/final.md", "---\ntags: [ος]\n---\n"),
+        ("/v/medial.md", "---\ntags: [οσ]\n---\n"),
+    ];
+    let mut fs = MemFs::new();
+    let mut probe = FakeProbe::new().home("/h");
+    for (path, text) in files {
+        fs = fs.with_file(path, text);
+        probe = probe.file(path, text);
+    }
+    let opts = Options::default()
+        .fs(Arc::new(fs))
+        .probe(Arc::new(probe))
+        .enumerator(Arc::new(NoEnumerator))
+        .index(IndexMode::Memory);
+    let ws = Workspace::open_for(Path::new("/v/upper.md"), opts).unwrap();
+
+    // `"ΟΣ".to_lowercase() == "ος"` (final sigma), NOT `"οσ"`.
+    let mut q = NoteQuery::default();
+    q.tag = vec![tag("ος")];
+    assert_eq!(names(&ws, &q), ["final.md", "upper.md"]);
+
+    q.tag = vec![tag("οσ")];
+    assert_eq!(names(&ws, &q), ["medial.md"]);
+
+    q.tag = vec![tag("*ς")];
+    assert_eq!(names(&ws, &q), ["final.md", "upper.md"]);
+}
+
+#[test]
+fn overlay_modified_comes_from_disk_and_unsaved_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join(".mdroots"), "").unwrap();
+    std::fs::write(root.join("saved.md"), "# Saved\n").unwrap();
+    let ws = Workspace::open_at(&root, Options::default().index(IndexMode::Memory)).unwrap();
+
+    let saved = root.join("saved.md");
+    let unsaved = root.join("unsaved.md");
+    ws.set_overlay(&saved, "# Saved Overlay\n").unwrap();
+    ws.set_overlay(&unsaved, "# Unsaved Overlay\n").unwrap();
+
+    let mut q = NoteQuery::default();
+    q.sort = Some((SortKey::Modified, false));
+    let desc = ws.query(&q).unwrap();
+    assert_eq!(desc.len(), 2);
+    assert_eq!(desc[0].path, saved);
+    assert!(desc[0].modified.is_some());
+    assert_eq!(desc[1].path, unsaved);
+    assert!(desc[1].modified.is_none());
+
+    // Unknown modified sorts last in ascending order too.
+    q.sort = Some((SortKey::Modified, true));
+    let asc = ws.query(&q).unwrap();
+    assert_eq!(asc[0].path, saved);
+    assert_eq!(asc[1].path, unsaved);
 }
 
 #[test]

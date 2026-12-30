@@ -382,6 +382,36 @@ fn check_counts_columns_in_characters() {
 }
 
 #[test]
+fn check_on_unindexed_binary_md_exits_0() {
+    let v = Vault::corpus("zk-min");
+    std::fs::write(v.dir().join("bin.md"), b"not\0markdown").unwrap();
+    let r = v.run(&["check", "bin.md"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert!(r.stdout.is_empty(), "{}", r.stdout);
+    assert_eq!(r.stderr, "1 files, 0 errors, 0 warnings, 0 info, 0 hints\n");
+}
+
+#[test]
+fn check_diagnostic_heavy_file_orders_by_line_and_col() {
+    let v = Vault::corpus("zk-min");
+    v.write(
+        "broken.md",
+        "# Broken\n\n\
+         😀 [first](miss-1) and [second](miss-2)\n\
+         [third](miss-3) [fourth](miss-4)\n",
+    );
+    let r = v.run(&["check", "--quiet", "broken.md"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(
+        r.stdout,
+        "broken.md:3:3: hint: broken link: miss-1\n\
+         broken.md:3:23: hint: broken link: miss-2\n\
+         broken.md:4:1: hint: broken link: miss-3\n\
+         broken.md:4:17: hint: broken link: miss-4\n"
+    );
+}
+
+#[test]
 fn check_dedupes_files_across_paths_and_prints_outside_paths_absolute() {
     let v = Vault::corpus("zk-min");
     let r = v.run(&["check", ".", "broken.md", "./"]);

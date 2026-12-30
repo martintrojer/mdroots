@@ -1,6 +1,7 @@
 //! [`Workspace`]: one root, discovered and indexed in memory.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
@@ -952,7 +953,7 @@ impl Workspace {
     /// `path`'s modification time on disk; `None` when the stat fails or
     /// the filesystem reports no time (exactly zero, as in-memory
     /// filesystems do). Times before the epoch are kept.
-    fn modified(&self, path: &Path) -> Option<SystemTime> {
+    pub(crate) fn modified(&self, path: &Path) -> Option<SystemTime> {
         let ns = self.inner.fs.stat(path).ok()?.mtime_ns;
         if ns == 0 {
             return None;
@@ -985,11 +986,20 @@ impl Workspace {
             .map(|p| self.inner.fs.canonicalize(p).unwrap_or_else(|_| p.clone()))
             .collect();
         let store = self.store();
-        // Lowercase name -> (notes, spellings with their note counts in
-        // first-seen order).
-        type Group = (usize, Vec<(String, usize)>);
-        let mut groups: BTreeMap<String, Group> = BTreeMap::new();
-        for rel in store.files() {
+        struct Spelling {
+            name: String,
+            count: usize,
+            last_note: usize,
+        }
+        struct Group {
+            count: usize,
+            last_note: usize,
+            spellings: Vec<Spelling>,
+        }
+        // Lowercase name -> note count and spellings in first-seen path order.
+        let mut groups: HashMap<String, Group> = HashMap::new();
+        let mut key_buf = String::new();
+        for (idx, rel) in store.files().enumerate() {
             let Some(doc) = store.document(rel) else {
                 continue;
             };
@@ -999,32 +1009,64 @@ impl Workspace {
                     continue;
                 }
             }
-            let mut seen = BTreeSet::new();
-            for t in tag_names(doc) {
-                let key = t.to_lowercase();
-                let g = groups.entry(key.clone()).or_default();
-                if seen.insert(key) {
-                    g.0 += 1;
+            let note_id = idx + 1;
+            for tag in doc.tags() {
+                let raw = tag.name.as_str();
+                let key: Cow<'_, str> = if raw.is_ascii() {
+                    if raw.bytes().all(|b| !b.is_ascii_uppercase()) {
+                        Cow::Borrowed(raw)
+                    } else {
+                        key_buf.clear();
+                        key_buf.push_str(raw);
+                        key_buf.make_ascii_lowercase();
+                        Cow::Borrowed(key_buf.as_str())
+                    }
+                } else {
+                    Cow::Owned(raw.to_lowercase())
+                };
+                let g = match groups.get_mut(key.as_ref()) {
+                    Some(g) => g,
+                    None => groups.entry(key.into_owned()).or_insert_with(|| Group {
+                        count: 0,
+                        last_note: 0,
+                        spellings: Vec::new(),
+                    }),
+                };
+                if g.last_note != note_id {
+                    g.last_note = note_id;
+                    g.count += 1;
                 }
-                match g.1.iter_mut().find(|(s, _)| *s == t) {
-                    Some(s) => s.1 += 1,
-                    None => g.1.push((t, 1)),
+                match g.spellings.iter_mut().find(|s| s.name == raw) {
+                    Some(s) => {
+                        if s.last_note != note_id {
+                            s.last_note = note_id;
+                            s.count += 1;
+                        }
+                    }
+                    None => g.spellings.push(Spelling {
+                        name: raw.to_owned(),
+                        count: 1,
+                        last_note: note_id,
+                    }),
                 }
             }
         }
-        groups
-            .into_values()
-            .map(|(n, spellings)| {
+        let mut out: Vec<(String, String, usize)> = groups
+            .into_iter()
+            .map(|(key, g)| {
                 // max_by_key keeps the last maximum: reverse for the first.
-                let label = spellings
+                let label = g
+                    .spellings
                     .into_iter()
                     .rev()
-                    .max_by_key(|(_, c)| *c)
-                    .map(|(s, _)| s)
+                    .max_by_key(|s| s.count)
+                    .map(|s| s.name)
                     .unwrap_or_default();
-                (label, n)
+                (key, label, g.count)
             })
-            .collect()
+            .collect();
+        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        out.into_iter().map(|(_, label, n)| (label, n)).collect()
     }
 
     /// The root's effective settings (link style, tag syntaxes, broken-link
@@ -1171,6 +1213,28 @@ impl Workspace {
         Ok(doc.line_index().line_col(doc.source(), offset, enc))
     }
 
+    /// 0-based `(line, column)` for each byte offset in `offsets`, in the
+    /// note's current text (the overlay wins). `Unsupported` for a note that
+    /// is not indexed.
+    pub fn line_cols(
+        &self,
+        path: &Path,
+        offsets: &[usize],
+        enc: PositionEncoding,
+    ) -> Result<Vec<(u32, u32)>, Error> {
+        let rel = self.rel(path)?;
+        let store = self.store();
+        let doc = store
+            .document(&rel)
+            .ok_or_else(|| Error::new(ErrorKind::Unsupported, format!("{rel}: not indexed")))?;
+        let index = doc.line_index();
+        let src = doc.source();
+        Ok(offsets
+            .iter()
+            .map(|&off| index.line_col(src, off, enc))
+            .collect())
+    }
+
     /// Whether only the opened file belongs to this workspace.
     pub(crate) fn is_single(&self) -> bool {
         self.inner.single
@@ -1299,7 +1363,7 @@ fn first_note(fs: &dyn FileSystem, dir: &Path, cancel: &Cancel) -> Result<Option
 }
 
 /// The creation time in the frontmatter: `date`, else `created`.
-fn fm_created(doc: &Document) -> Option<SystemTime> {
+pub(crate) fn fm_created(doc: &Document) -> Option<SystemTime> {
     let fm = doc.frontmatter()?;
     ["date", "created"].iter().find_map(|k| match fm.get(k)? {
         mdroots_syntax::Value::Str(s) => parse_fm_date(s),
@@ -1319,7 +1383,7 @@ pub(crate) fn parse_fm_date(s: &str) -> Option<SystemTime> {
     crate::query::parse_absolute(s)
 }
 
-fn tag_names(doc: &Document) -> Vec<String> {
+pub(crate) fn tag_names(doc: &Document) -> Vec<String> {
     let mut seen = BTreeSet::new();
     doc.tags()
         .filter(|t| seen.insert(t.name.clone()))
