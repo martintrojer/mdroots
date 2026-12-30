@@ -7,12 +7,16 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mdroots_core::memstore::counts;
+use mdroots_core::memstore::{counts, valid_rel};
 use mdroots_core::{Cancel, Error, ErrorKind, FileSystem, FsKind, MemStore, Meta};
-use mdroots_resolve::ladder::LinkStatus;
+use mdroots_resolve::dialect::{RootConventions, detect};
+use mdroots_resolve::env::ResolveEnv;
+use mdroots_resolve::ladder::{LinkStatus, Resolution, ResolveCtx, resolve};
 use mdroots_resolve::normalize::percent_decode;
 use mdroots_resolve::{KeyKind, KeyLookup, ResolveStep, doc_keys};
-use mdroots_syntax::{Dialect, Document, Link, LinkKind, html_destination, parse};
+use mdroots_syntax::{
+    Dialect, Document, Link, LinkKind, ParseOptions, html_destination, parse, parse_bytes,
+};
 
 use crate::links::{encode_destination, relative_path};
 use crate::workspace::{Workspace, is_note};
@@ -139,8 +143,14 @@ impl Workspace {
         let case_sensitive = self.fs().case_sensitive(&root);
         // Most specific folder first.
         folders.sort_by_key(|(o, _)| std::cmp::Reverse(o.len()));
-        let (post, post_fs) =
-            self.post_move_store(store, &map, &folders, case_sensitive, cancel)?;
+        let post_fs = Arc::new(MovedFs::new(
+            self.fs_arc(),
+            &root,
+            &map,
+            &folders,
+            case_sensitive,
+        ));
+        let post = PostMoveOverlay::new(store, post_fs.clone(), &map, cancel)?;
         // Where a path target is after the moves: a moved note, or any
         // path (file, directory) under a moved folder.
         let moved = |rel: &str| -> Option<String> {
@@ -148,7 +158,30 @@ impl Workspace {
                 .cloned()
                 .or_else(|| in_folder(&folders, rel, case_sensitive))
         };
-        for from in store.files() {
+        // Folder moves can rewrite links to unindexed attachments, which
+        // `backlinks()` does not track, so scan every note. For note-only
+        // moves, only backlinks to moved notes and moved notes that changed
+        // directory can need edits.
+        let candidates: Vec<String> = if folders.is_empty() {
+            let mut cands: Vec<String> = Vec::new();
+            for (old, new) in &map {
+                cancel.check()?;
+                if parent(old) != parent(new) {
+                    cands.push(old.clone());
+                }
+                for (from, _) in store.backlinks_cancellable(old, cancel)? {
+                    cands.push(from);
+                }
+                cancel.check()?;
+            }
+            cands.sort();
+            cands.dedup();
+            cands
+        } else {
+            store.files().map(str::to_owned).collect()
+        };
+        for from in &candidates {
+            let from = from.as_str();
             cancel.check()?;
             let Some(doc) = store.document(from) else {
                 continue;
@@ -241,7 +274,13 @@ impl Workspace {
                             &src[link.range.start..span.start],
                             &src[span.end..link.range.end]
                         );
-                        lands_after(&post, from_after, &spliced, t, target_after)
+                        lands_after_with(
+                            |from, l| post.resolve_link(from, l),
+                            from_after,
+                            &spliced,
+                            t,
+                            target_after,
+                        )
                     };
                     [preferred, ctx.slash_rooted(), ctx.file_relative()]
                         .into_iter()
@@ -267,44 +306,214 @@ impl Workspace {
     }
 }
 
-impl Workspace {
-    /// The store as it will be after the moves in `map`: every indexed
-    /// note's current text (overlay wins) under its new path, over a
-    /// filesystem that shows the moves, with the same code dirs. Re-parses
-    /// every note.
-    fn post_move_store(
-        &self,
-        store: &MemStore,
-        map: &HashMap<String, String>,
-        folders: &[(String, String)],
-        case_sensitive: bool,
-        cancel: &Cancel,
-    ) -> Result<(MemStore, Arc<MovedFs>), Error> {
-        let root = store.root().to_path_buf();
-        let contents = store
-            .files()
-            .filter_map(|f| {
-                let text = store.document(f)?.source();
-                let at = map.get(f).map_or(f, String::as_str);
-                Some((at.to_owned(), Arc::from(text.as_bytes())))
-            })
-            .collect();
-        let fs = Arc::new(MovedFs::new(
-            self.fs_arc(),
-            &root,
-            map,
-            folders,
-            case_sensitive,
-        ));
-        let mut post = MemStore::from_contents(fs.clone(), root, contents, cancel)?;
-        post.set_code_dirs(store.code_dirs().to_vec());
-        Ok((post, fs))
+/// Config files larger than this are ignored by dialect detection (matches
+/// `MemStore`).
+const MAX_CONFIG: usize = 256 * 1024;
+
+/// [`ResolveEnv`] over [`MovedFs`] for post-move convention detection and
+/// link resolution.
+struct PostMoveEnv {
+    fs: Arc<MovedFs>,
+    root: PathBuf,
+    case_sensitive: bool,
+    home: Option<PathBuf>,
+}
+
+impl ResolveEnv for PostMoveEnv {
+    fn exists(&self, root_rel: &str) -> bool {
+        self.fs.stat(&self.root.join(root_rel)).is_ok()
     }
+
+    fn is_file(&self, root_rel: &str) -> bool {
+        self.fs
+            .stat(&self.root.join(root_rel))
+            .is_ok_and(|m| m.is_file)
+    }
+
+    fn case_sensitive(&self) -> bool {
+        self.case_sensitive
+    }
+
+    fn home_dir(&self) -> Option<&Path> {
+        self.home.as_deref()
+    }
+
+    fn read_config(&self, root_rel: &str) -> Option<String> {
+        let p = self.root.join(root_rel);
+        let meta = self.fs.stat(&p).ok()?;
+        if meta.dataless || meta.size > MAX_CONFIG as u64 {
+            return None;
+        }
+        let (bytes, _) = self.fs.read(&p).ok()?;
+        (bytes.len() <= MAX_CONFIG)
+            .then(|| String::from_utf8(bytes.to_vec()).ok())
+            .flatten()
+    }
+}
+
+/// Lightweight post-move view over `base`: masks out moved and overwritten
+/// paths, re-parses ONLY winning moved notes under their new paths (so
+/// `.md` <-> `.org` dialect and filename-ID keys update), and overlays their
+/// keys on `base`'s [`KeyLookup`].
+struct PostMoveOverlay<'a> {
+    base: &'a MemStore,
+    env: PostMoveEnv,
+    conventions: RootConventions,
+    code_dirs: &'a [String],
+    /// Paths whose original entry in `base` is gone or overwritten.
+    removed: HashSet<String>,
+    /// Winning moved notes re-parsed at their destination paths.
+    added: HashMap<String, Document>,
+    /// Postings for `added`: kind -> key -> sorted, deduped destination paths.
+    added_index: HashMap<KeyKind, HashMap<String, Vec<String>>>,
+}
+
+impl<'a> PostMoveOverlay<'a> {
+    fn new(
+        base: &'a MemStore,
+        fs: Arc<MovedFs>,
+        map: &HashMap<String, String>,
+        cancel: &Cancel,
+    ) -> Result<Self, Error> {
+        let root = base.root().to_path_buf();
+        let root = fs.canonicalize(&root).unwrap_or(root);
+        let case_sensitive = fs.case_sensitive(&root);
+        let env = PostMoveEnv {
+            fs,
+            root,
+            case_sensitive,
+            home: std::env::var_os("HOME").map(PathBuf::from),
+        };
+        let conventions = detect(&env);
+
+        // Sort (old, new) pairs by source path `old` so destination
+        // collisions break ties identically to `MemStore::from_contents`
+        // (lowest source path wins).
+        let mut moves: Vec<(&str, &str)> = map
+            .iter()
+            .map(|(old, new)| (old.as_str(), new.as_str()))
+            .collect();
+        moves.sort_by(|a, b| a.0.cmp(b.0));
+
+        // 1. Remove all moved source paths first (handles swaps and chains).
+        let mut removed: HashSet<String> = moves.iter().map(|(old, _)| (*old).to_owned()).collect();
+
+        // 2. Determine the winning source for each destination path.
+        let mut winners: HashMap<&str, &str> = HashMap::new();
+        for &(old, new) in &moves {
+            if winners.contains_key(new) {
+                continue;
+            }
+            let unmoved_at_dest = base.document(new).is_some() && !map.contains_key(new);
+            if unmoved_at_dest && new < old {
+                // Unmoved note at `new` sorts before `old`: stays as-is in `base`.
+                winners.insert(new, new);
+                continue;
+            }
+            if unmoved_at_dest {
+                // Moved note `old < new` overwrites the unmoved note at `new`.
+                removed.insert(new.to_owned());
+            }
+            winners.insert(new, old);
+        }
+
+        // 3. Re-parse ONLY winning moved notes under their destination path.
+        let mut added: HashMap<String, Document> = HashMap::new();
+        let mut added_index: HashMap<KeyKind, HashMap<String, Vec<String>>> = HashMap::new();
+        let mut sorted_winners: Vec<(&str, &str)> = winners.into_iter().collect();
+        sorted_winners.sort_by(|a, b| a.0.cmp(b.0));
+        for (new, src) in sorted_winners {
+            cancel.check()?;
+            if src == new && !map.contains_key(new) {
+                continue;
+            }
+            let Some(old_doc) = base.document(src) else {
+                continue;
+            };
+            if !valid_rel(new) {
+                continue;
+            }
+            let opts = parse_options(&conventions, new);
+            let Some(doc) = parse_bytes(old_doc.source().as_bytes(), &opts) else {
+                continue;
+            };
+            for (kind, key) in doc_keys(new, &doc, case_sensitive) {
+                added_index
+                    .entry(kind)
+                    .or_default()
+                    .entry(key)
+                    .or_default()
+                    .push(new.to_owned());
+            }
+            added.insert(new.to_owned(), doc);
+        }
+
+        Ok(PostMoveOverlay {
+            base,
+            env,
+            conventions,
+            code_dirs: base.code_dirs(),
+            removed,
+            added,
+            added_index,
+        })
+    }
+
+    fn root(&self) -> &Path {
+        &self.env.root
+    }
+
+    fn document(&self, rel: &str) -> Option<&Document> {
+        if let Some(doc) = self.added.get(rel) {
+            return Some(doc);
+        }
+        if self.removed.contains(rel) {
+            return None;
+        }
+        self.base.document(rel)
+    }
+
+    fn resolve_link(&self, from_root_rel: &str, link: &Link) -> Resolution {
+        let mut ctx = ResolveCtx::new(&self.env, self);
+        ctx.allow_partial = false;
+        ctx.root_abs = Some(&self.env.root);
+        ctx.code_dirs = self.code_dirs;
+        ctx.docs_dir = self.conventions.docs_dir.as_deref();
+        resolve(from_root_rel, link, &ctx)
+    }
+}
+
+impl KeyLookup for PostMoveOverlay<'_> {
+    fn lookup(&self, kind: KeyKind, key: &str) -> Vec<String> {
+        let mut out = self.base.lookup(kind, key);
+        if !self.removed.is_empty() {
+            out.retain(|p| !self.removed.contains(p));
+        }
+        if let Some(extra) = self.added_index.get(&kind).and_then(|m| m.get(key)) {
+            out.extend(extra.iter().cloned());
+            out.sort();
+            out.dedup();
+        }
+        out
+    }
+
+    fn partial(&self, _needle: &str) -> Vec<String> {
+        // `rename` never requests partial matches.
+        Vec::new()
+    }
+}
+
+fn parse_options(c: &RootConventions, root_rel: &str) -> ParseOptions {
+    let mut o = ParseOptions::new(Dialect::detect_from_path(Path::new(root_rel)));
+    o.hashtags = c.hashtags.unwrap_or(o.hashtags);
+    o.colon_tags = c.colon_tags.unwrap_or(o.colon_tags);
+    o.multiword_tags = c.multiword_tags.unwrap_or(o.multiword_tags);
+    o
 }
 
 /// Another note than `rel` has its stem key in `post` (normalised and
 /// case-folded as the resolver keys it).
-fn stem_shared(post: &MemStore, rel: &str, case_sensitive: bool) -> bool {
+fn stem_shared(post: &PostMoveOverlay<'_>, rel: &str, case_sensitive: bool) -> bool {
     let Some(doc) = post.document(rel) else {
         return false;
     };
@@ -349,6 +558,22 @@ pub(crate) fn lands_after(
     text: &str,
     target: &str,
 ) -> bool {
+    lands_after_with(
+        |from, l| post.resolve_link(from, l, false),
+        from_after,
+        spliced,
+        text,
+        target,
+    )
+}
+
+fn lands_after_with(
+    resolve_link: impl FnOnce(&str, &Link) -> Resolution,
+    from_after: &str,
+    spliced: &str,
+    text: &str,
+    target: &str,
+) -> bool {
     let doc = parse(spliced, Dialect::detect_from_path(Path::new(from_after)));
     let Some(l) = doc.links().next() else {
         return false;
@@ -356,7 +581,7 @@ pub(crate) fn lands_after(
     if link_path(l) != text {
         return false;
     }
-    let r = post.resolve_link(from_after, l, false);
+    let r = resolve_link(from_after, l);
     r.status != LinkStatus::Ambiguous && r.targets.first().map(String::as_str) == Some(target)
 }
 

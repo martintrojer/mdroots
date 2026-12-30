@@ -615,7 +615,37 @@ impl MemStore {
     /// links, built on first use, patched incrementally on same-key edits,
     /// and dropped on other content changes.
     pub fn backlinks(&self, root_rel: &str) -> Vec<(String, Link)> {
-        let index = self.caches.backlinks.get_or_init(|| self.build_backlinks());
+        let index = self.caches.backlinks.get_or_init(|| {
+            self.build_backlinks_cancellable(None)
+                .expect("uncancellable backlinks build cannot fail")
+        });
+        self.backlinks_from(index, root_rel)
+    }
+
+    /// Like [`backlinks`](Self::backlinks), but checks `cancel` per note when
+    /// the backlink index is cold. If cancelled mid-build, returns
+    /// [`ErrorKind::Cancelled`] without populating the cache.
+    pub fn backlinks_cancellable(
+        &self,
+        root_rel: &str,
+        cancel: &Cancel,
+    ) -> Result<Vec<(String, Link)>, Error> {
+        cancel.check()?;
+        let index = match self.caches.backlinks.get() {
+            Some(index) => index,
+            None => {
+                let built = self.build_backlinks_cancellable(Some(cancel))?;
+                let _ = self.caches.backlinks.set(built);
+                self.caches
+                    .backlinks
+                    .get()
+                    .expect("backlinks cache just populated")
+            }
+        };
+        Ok(self.backlinks_from(index, root_rel))
+    }
+
+    fn backlinks_from(&self, index: &Backlinks, root_rel: &str) -> Vec<(String, Link)> {
         let refs = self
             .paths
             .get(root_rel)
@@ -742,13 +772,16 @@ impl MemStore {
 
     /// Iterates sources in path order, so every bucket is sorted by source
     /// path, then link order.
-    fn build_backlinks(&self) -> Backlinks {
+    fn build_backlinks_cancellable(&self, cancel: Option<&Cancel>) -> Result<Backlinks, Error> {
         let n = self.slots.len();
         let mut out = Backlinks {
             by_target: vec![Vec::new(); n],
             outgoing: vec![Vec::new(); n],
         };
         for (from, &id) in &self.paths {
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
             let Some(doc) = self.slot(id).entry.current() else {
                 continue;
             };
@@ -775,7 +808,7 @@ impl MemStore {
         }
         out.by_target.iter_mut().for_each(Vec::shrink_to_fit);
         out.outgoing.iter_mut().for_each(Vec::shrink_to_fit);
-        out
+        Ok(out)
     }
 
     /// Whether `anchor` exists in the indexed note `target_root_rel`.
