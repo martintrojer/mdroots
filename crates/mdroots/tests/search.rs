@@ -344,3 +344,88 @@ fn latin1_note_is_searchable_in_db_and_memory() {
         BTreeSet::from([latin1_note])
     );
 }
+
+#[test]
+fn naive_early_stop_follows_path_order_not_byte_order() {
+    // In byte order `a-b.md` ('-' = 0x2d) comes before `a/z.md` ('/' = 0x2f),
+    // but in `Path` component order `a/z.md` ("a", "z.md") comes before `a-b.md`.
+    let ws = mem_ws(&[
+        ("/v/a.md", "unrelated\n"),
+        ("/v/a-b.md", "target word\n"),
+        ("/v/a/z.md", "target word\n"),
+    ]);
+    assert_eq!(ws.role(), None);
+    let one = ws.full_text("target", 1, &Cancel::new()).unwrap();
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].path, PathBuf::from("/v/a/z.md"));
+    let two = ws.full_text("target", 2, &Cancel::new()).unwrap();
+    assert_eq!(
+        two.iter().map(|h| h.path.as_path()).collect::<Vec<_>>(),
+        [Path::new("/v/a/z.md"), Path::new("/v/a-b.md")]
+    );
+}
+
+#[test]
+fn streaming_matcher_handles_phrases_overlaps_accents_and_prefix() {
+    let ws = mem_ws(&[
+        ("/v/a.md", "Café and cafe\u{301}s\n"),
+        ("/v/b.md", "foo\nbar\nbaz\n"),
+        ("/v/c.md", "a a a b\n"),
+        ("/v/d.md", "a b a b a b c\n"),
+        ("/v/e.md", "foo\nbarista\n"),
+        ("/v/f.md", "a a a c\n"),
+    ]);
+    let names = |q: &str| -> Vec<String> {
+        search(&ws, q)
+            .into_iter()
+            .map(|h| h.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    };
+    // Accent folding in both precomposed and decomposed forms.
+    assert_eq!(names("cafe"), ["a.md"]);
+    assert_eq!(names("cafes"), ["a.md"]);
+    // Cross-line phrase.
+    assert_eq!(names("foo-bar"), ["b.md", "e.md"]);
+    // Overlapping partial phrase matches.
+    assert_eq!(names("a-a-b"), ["c.md"]);
+    assert_eq!(names("a-b-a-b-c"), ["d.md"]);
+    // Last-term prefix matching on a multi-token phrase vs non-last exact matching.
+    assert_eq!(names("foo-ba"), ["b.md", "e.md"]);
+    assert_eq!(names("foo-ba baz"), Vec::<String>::new());
+    assert_eq!(names("foo-bar baz"), ["b.md"]);
+}
+
+#[test]
+fn matching_paths_respects_overlays_in_db_and_memory_modes() {
+    let (tmp, dir) = zkvault();
+    let note = dir.join("journal/2026/W40.md");
+    let draft = dir.join("overlay-only.md");
+    for opts in [
+        std_opts().cache_dir(tmp.path().join("cache")),
+        std_opts().index(IndexMode::Memory),
+    ] {
+        let ws = Workspace::open_for(&note, opts).unwrap();
+        let m = |q: &str| ws.matching_paths(q, &Cancel::new()).unwrap();
+
+        // Baseline: DB and memory agree with full_text.
+        assert_eq!(m("retro"), BTreeSet::from([note.clone()]));
+        assert_eq!(m("the"), paths(&search(&ws, "the")));
+        assert!(m("").is_empty());
+        assert!(m("---").is_empty());
+
+        // Edited note overlay: removes old match ("retro"), adds new match ("zebra").
+        ws.set_overlay(&note, "# Draft\n\nunsaved zebra\n").unwrap();
+        assert!(m("retro").is_empty());
+        assert_eq!(m("zebra"), BTreeSet::from([note.clone()]));
+
+        // Overlay-only note: shows up in matching_paths.
+        ws.set_overlay(&draft, "zebra crossing\n").unwrap();
+        assert_eq!(m("zebra"), BTreeSet::from([note.clone(), draft.clone()]));
+
+        // Clearing overlays restores original state and drops overlay-only note.
+        ws.clear_overlay(&draft).unwrap();
+        ws.clear_overlay(&note).unwrap();
+        assert!(m("zebra").is_empty());
+        assert_eq!(m("retro"), BTreeSet::from([note.clone()]));
+    }
+}

@@ -400,7 +400,7 @@ impl Workspace {
         let include = self.prefixes(&q.paths);
         let exclude = self.prefixes(&q.exclude);
         let matched = match &q.matching {
-            Some(m) => Some(self.matching_paths(m)?),
+            Some(m) => Some(self.matching_paths(m, &Cancel::new())?),
             None => None,
         };
         let orphans = match q.orphan {
@@ -498,11 +498,6 @@ impl Workspace {
             .iter()
             .map(|p| self.fs().canonicalize(p).unwrap_or_else(|_| p.clone()))
             .collect()
-    }
-
-    fn matching_paths(&self, m: &str) -> Result<BTreeSet<PathBuf>, Error> {
-        let hits = self.full_text(m, usize::MAX, &Cancel::new())?;
-        Ok(hits.into_iter().map(|h| h.path).collect())
     }
 
     /// Indexed notes with a counted link to every one of `targets`

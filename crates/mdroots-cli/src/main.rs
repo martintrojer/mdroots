@@ -666,11 +666,7 @@ fn notes(out: &Out, args: &[String]) -> Result<Outcome, Error> {
     };
     let mut found = ws.query(&q)?;
     for m in more_matching {
-        let hits: BTreeSet<PathBuf> = ws
-            .full_text(m, usize::MAX, &Cancel::new())?
-            .into_iter()
-            .map(|h| h.path)
-            .collect();
+        let hits = ws.matching_paths(m, &Cancel::new())?;
         found.retain(|n| hits.contains(&n.path));
     }
     if let Some(l) = limit {

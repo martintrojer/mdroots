@@ -532,6 +532,27 @@ impl IndexDb {
             .map_err(sql_err)?;
         rows.collect::<Result<_, _>>().map_err(sql_err)
     }
+
+    /// Path-only full-text search over the cached contents: up to `limit`
+    /// matching root-relative paths, unordered (skips `snippet()`, `bm25()`,
+    /// and `ORDER BY`). Same plain-text query rules as [`IndexDb::search`].
+    pub fn search_paths(&self, query: &str, limit: usize) -> Result<Vec<String>, Error> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(q) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT path FROM fts WHERE fts MATCH ?1 LIMIT ?2")
+            .map_err(sql_err)?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = st
+            .query_map(params![q, limit], |r| r.get(0))
+            .map_err(sql_err)?;
+        rows.collect::<Result<_, _>>().map_err(sql_err)
+    }
 }
 
 /// Read `(fts_complete, fts_last_id)` from `meta`.
