@@ -912,3 +912,281 @@ fn a_folded_code_mention_spelling_is_not_a_backlink() {
     assert!(s.backlinks("notes/a.md").is_empty());
     assert_eq!(froms(&s.backlinks("Notes/A.md")), ["c.md"]);
 }
+
+// --- incremental cache differential tests -------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn range(&mut self, n: usize) -> usize {
+        (self.next() as usize) % n
+    }
+
+    fn pick<'a, T>(&mut self, slice: &'a [T]) -> &'a T {
+        &slice[self.range(slice.len())]
+    }
+}
+
+#[derive(Clone)]
+struct NoteHeader {
+    fm: String,
+    first_h1: Option<String>,
+}
+
+fn gen_header(rng: &mut Rng) -> NoteHeader {
+    let fm = match rng.range(5) {
+        0 => String::new(),
+        1 => format!("---\ntitle: Title {}\n---\n", rng.range(4)),
+        2 => format!("---\nid: id-{}\n---\n", rng.range(4)),
+        3 => format!(
+            "---\naliases: [al-{}, al-{}]\n---\n",
+            rng.range(4),
+            rng.range(4)
+        ),
+        _ => format!(
+            "---\ntitle: T{}\nid: id-{}\naliases: [al-{}]\nslug: /s/{}/\n---\n",
+            rng.range(3),
+            rng.range(3),
+            rng.range(3),
+            rng.range(3),
+        ),
+    };
+    let first_h1 = match rng.range(3) {
+        0 => None,
+        _ => Some(format!("# Heading {}\n", rng.range(4))),
+    };
+    NoteHeader { fm, first_h1 }
+}
+
+fn gen_body(rng: &mut Rng) -> String {
+    const LINKS: &[&str] = &[
+        "[[a]]",
+        "[[b]]",
+        "[[c]]",
+        "[[sub/c]]",
+        "[[sub/d|D]]",
+        "[[other/c]]",
+        "[[deep/sub/e]]",
+        "[[missing]]",
+        "[[al-0]]",
+        "[[id-0]]",
+        "[m](a.md)",
+        "[m](../a.md)",
+        "[m](sub/c.md)",
+        "[m](b)",
+        "[m](assets/pic.png)",
+        "[m](nope.md)",
+        "[ext](https://example.com)",
+        "`[[a]]`",
+        "[^fn1]",
+    ];
+    const TAGS: &[&str] = &["#alpha", "#beta", "#gamma", "#delta", "#epsilon"];
+
+    let mut out = String::new();
+    // Optional second H1 (tests h1_is_title without changing first H1 key).
+    if rng.range(4) == 0 {
+        out.push_str("# Second H1\n\n");
+    }
+    // Optional H2s.
+    for i in 0..rng.range(3) {
+        out.push_str(&format!("## Sub {i} {}\n\n", rng.range(5)));
+    }
+    // Prose + links.
+    let n_links = rng.range(6);
+    for i in 0..n_links {
+        out.push_str(&format!("word{i} {} ", rng.pick(LINKS)));
+    }
+    out.push('\n');
+    // Tags (with possible duplicates in the same doc).
+    let n_tags = rng.range(4);
+    for _ in 0..n_tags {
+        out.push_str(rng.pick::<&str>(TAGS));
+        out.push(' ');
+    }
+    out.push('\n');
+    // Optional code block with link-like text (must be ignored).
+    if rng.range(3) == 0 {
+        out.push_str("```\n[[a]] [m](b.md)\n```\n");
+    }
+    out
+}
+
+fn render_note(h: &NoteHeader, body: &str) -> String {
+    let mut s = h.fm.clone();
+    if let Some(h1) = &h.first_h1 {
+        s.push_str(h1);
+        s.push('\n');
+    }
+    s.push_str(body);
+    s
+}
+
+fn fresh_store_from(
+    fs: Arc<MemFs>,
+    disk: &std::collections::BTreeMap<String, String>,
+    overlays: &std::collections::BTreeMap<String, String>,
+) -> MemStore {
+    let contents: Vec<(String, Arc<[u8]>)> = disk
+        .iter()
+        .map(|(p, text)| (p.clone(), Arc::from(text.as_bytes())))
+        .collect();
+    let mut s = MemStore::from_contents(fs, PathBuf::from("/"), contents, &Cancel::new()).unwrap();
+    for (p, text) in overlays {
+        s.set_overlay(p, text);
+    }
+    s
+}
+
+#[test]
+fn incremental_caches_match_fresh_store_over_1000_randomized_steps() {
+    use std::collections::BTreeMap;
+
+    const POOL: &[&str] = &[
+        "a.md",
+        "b.md",
+        "sub/c.md",
+        "sub/d.md",
+        "other/c.md",
+        "deep/sub/e.md",
+        "f.md",
+        "g.md",
+    ];
+
+    let mut rng = Rng(0x5eed_cafe_1234_5678);
+    let mut disk: BTreeMap<String, String> = BTreeMap::new();
+    let mut overlays: BTreeMap<String, String> = BTreeMap::new();
+    let mut headers: BTreeMap<String, NoteHeader> = BTreeMap::new();
+
+    // Seed initial notes.
+    for &p in &POOL[..5] {
+        let h = gen_header(&mut rng);
+        let body = gen_body(&mut rng);
+        disk.insert(p.to_owned(), render_note(&h, &body));
+        headers.insert(p.to_owned(), h);
+    }
+
+    let fs = Arc::new(MemFs::new().with_file("/assets/pic.png", "png"));
+    let mut store = fresh_store_from(fs.clone(), &disk, &overlays);
+
+    for step in 0..1000 {
+        let path = (*rng.pick(POOL)).to_owned();
+        let op = rng.range(10);
+        match op {
+            // Same-key overlay edit (high frequency: exercises incremental patching).
+            0..=3 => {
+                let h = headers
+                    .entry(path.clone())
+                    .or_insert_with(|| gen_header(&mut rng))
+                    .clone();
+                let body = gen_body(&mut rng);
+                let text = render_note(&h, &body);
+                overlays.insert(path.clone(), text.clone());
+                store.set_overlay(&path, &text);
+            }
+            // Key-changing overlay edit.
+            4 => {
+                let h = gen_header(&mut rng);
+                let body = gen_body(&mut rng);
+                let text = render_note(&h, &body);
+                headers.insert(path.clone(), h);
+                overlays.insert(path.clone(), text.clone());
+                store.set_overlay(&path, &text);
+            }
+            // Clear overlay.
+            5 => {
+                overlays.remove(&path);
+                store.clear_overlay(&path);
+            }
+            // Same-key disk edit via apply_contents.
+            6..=7 => {
+                let h = headers
+                    .entry(path.clone())
+                    .or_insert_with(|| gen_header(&mut rng))
+                    .clone();
+                let body = gen_body(&mut rng);
+                let text = render_note(&h, &body);
+                disk.insert(path.clone(), text.clone());
+                store.apply_contents(vec![(path, Some(Arc::from(text.as_bytes())))]);
+            }
+            // Key-changing disk edit (or add) via apply_contents.
+            8 => {
+                let h = gen_header(&mut rng);
+                let body = gen_body(&mut rng);
+                let text = render_note(&h, &body);
+                headers.insert(path.clone(), h);
+                disk.insert(path.clone(), text.clone());
+                store.apply_contents(vec![(path, Some(Arc::from(text.as_bytes())))]);
+            }
+            // Delete from disk via apply_contents (forces NoteId reuse).
+            _ => {
+                disk.remove(&path);
+                store.apply_contents(vec![(path, None)]);
+            }
+        }
+
+        let fresh = fresh_store_from(fs.clone(), &disk, &overlays);
+        assert_eq!(
+            store.files().collect::<Vec<_>>(),
+            fresh.files().collect::<Vec<_>>(),
+            "step {step}: files mismatch"
+        );
+        assert_eq!(
+            all_backlinks(&store),
+            all_backlinks(&fresh),
+            "step {step}: backlinks mismatch"
+        );
+        assert_eq!(
+            store.policy(false),
+            fresh.policy(false),
+            "step {step}: policy(false) mismatch"
+        );
+        assert_eq!(
+            store.policy(true),
+            fresh.policy(true),
+            "step {step}: policy(true) mismatch"
+        );
+        assert_eq!(store.vote(), fresh.vote(), "step {step}: vote mismatch");
+    }
+}
+
+#[test]
+fn partial_cache_population_matches_fresh_store() {
+    use std::collections::BTreeMap;
+
+    let mut disk: BTreeMap<String, String> = BTreeMap::new();
+    disk.insert("a.md".into(), "# A\n\n[[b]] #one #two\n".into());
+    disk.insert("b.md".into(), "# B\n\n[a](a.md) #three\n".into());
+    disk.insert(
+        "c.md".into(),
+        "# C\n\n[[missing]] [p](assets/pic.png)\n".into(),
+    );
+    let fs = Arc::new(MemFs::new().with_file("/assets/pic.png", "png"));
+    let mut overlays: BTreeMap<String, String> = BTreeMap::new();
+    let mut store = fresh_store_from(fs.clone(), &disk, &overlays);
+
+    // Populate ONLY backlinks, then do same-key edits.
+    let _ = store.backlinks("b.md");
+    overlays.insert("a.md".into(), "# A\n\n[[b]] [[c]] #one #two #four\n".into());
+    store.set_overlay("a.md", overlays.get("a.md").unwrap());
+    let fresh = fresh_store_from(fs.clone(), &disk, &overlays);
+    assert_eq!(all_backlinks(&store), all_backlinks(&fresh));
+
+    // Populate ONLY policy(false) next, edit again, then check policy(true) & vote.
+    let _ = store.policy(false);
+    overlays.insert("b.md".into(), "# B\n\n[[a]] [[missing]]\n".into());
+    store.set_overlay("b.md", overlays.get("b.md").unwrap());
+    let fresh = fresh_store_from(fs.clone(), &disk, &overlays);
+    assert_eq!(store.policy(false), fresh.policy(false));
+    assert_eq!(store.policy(true), fresh.policy(true));
+    assert_eq!(store.vote(), fresh.vote());
+    assert_eq!(all_backlinks(&store), all_backlinks(&fresh));
+}
