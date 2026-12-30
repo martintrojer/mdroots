@@ -475,3 +475,106 @@ fn wiki_in_inline_code_is_not_also_a_code_mention() {
     let kinds: Vec<LinkKind> = doc.links().map(|l| l.kind).collect();
     assert_eq!(kinds, [LinkKind::Org]);
 }
+
+#[test]
+fn bare_paths_non_ascii_whitespace_boundaries() {
+    for ws in [
+        '\u{b}', '\u{85}', '\u{a0}', '\u{2003}', '\u{2028}', '\u{3000}',
+    ] {
+        let src = format!("prefix{ws}notes/foo.md{ws}suffix");
+        let doc = md(&src);
+        let paths: Vec<&str> = of_kind(&doc, LinkKind::BarePath)
+            .iter()
+            .map(|l| at(&doc, &l.range))
+            .collect();
+        assert_eq!(paths, ["notes/foo.md"], "ws={ws:?} src={src:?}");
+
+        let src2 = format!("{ws}./a.png{ws}../b/c.md{ws}");
+        let doc2 = md(&src2);
+        let paths2: Vec<&str> = of_kind(&doc2, LinkKind::BarePath)
+            .iter()
+            .map(|l| at(&doc2, &l.range))
+            .collect();
+        assert_eq!(paths2, ["./a.png", "../b/c.md"], "ws={ws:?} src={src2:?}");
+    }
+}
+
+#[test]
+fn bare_paths_multiple_slashes_and_dots_emitted_once() {
+    let src = "see a/b/c/d.e.f.md and ./x/y/../z.tar.gz.md end";
+    let doc = md(src);
+    let paths: Vec<&str> = of_kind(&doc, LinkKind::BarePath)
+        .iter()
+        .map(|l| at(&doc, &l.range))
+        .collect();
+    assert_eq!(paths, ["a/b/c/d.e.f.md", "./x/y/../z.tar.gz.md"]);
+}
+
+#[test]
+fn tags_colon_and_hash_option_combinations() {
+    let src = "prefix #hash and :col:tag: suffix";
+    let mut opts = ParseOptions::new(Dialect::Markdown);
+    opts.hashtags = true;
+    opts.colon_tags = false;
+    assert_eq!(
+        tags(&parse_with(src, &opts)),
+        [("hash".into(), TagSyntax::Hash)]
+    );
+
+    opts.hashtags = false;
+    opts.colon_tags = true;
+    assert_eq!(
+        tags(&parse_with(src, &opts)),
+        [
+            ("col".into(), TagSyntax::Colon),
+            ("tag".into(), TagSyntax::Colon),
+        ]
+    );
+
+    opts.hashtags = true;
+    opts.colon_tags = true;
+    assert_eq!(
+        tags(&parse_with(src, &opts)),
+        [
+            ("hash".into(), TagSyntax::Hash),
+            ("col".into(), TagSyntax::Colon),
+            ("tag".into(), TagSyntax::Colon),
+        ]
+    );
+
+    // Org disables inline colon tags even when colon_tags is enabled.
+    let mut org = ParseOptions::new(Dialect::Org);
+    org.hashtags = true;
+    org.colon_tags = true;
+    assert_eq!(
+        tags(&parse_with(src, &org)),
+        [("hash".into(), TagSyntax::Hash)]
+    );
+}
+
+#[test]
+fn org_code_spans_with_and_without_markers() {
+    let src = "plain prose without markers\nsee =src/main.rs= and ~docs/a.org~ here\n";
+    let doc = parse(src, Dialect::Org);
+    check_ranges(&doc);
+    let mentions: Vec<String> = of_kind(&doc, LinkKind::CodeMention)
+        .iter()
+        .map(|l| l.target().raw().to_owned())
+        .collect();
+    assert_eq!(mentions, ["src/main.rs", "docs/a.org"]);
+}
+
+#[test]
+fn footnotes_and_urls_trigger_edge_cases() {
+    let doc = md("a^b[^1] and [^^2] and foohttp://https://x.com/a and a:b http:// end");
+    let fns: Vec<String> = of_kind(&doc, LinkKind::Footnote)
+        .iter()
+        .map(|l| l.target().raw().to_owned())
+        .collect();
+    assert_eq!(fns, ["^1", "^^2"]);
+    let urls: Vec<String> = of_kind(&doc, LinkKind::Url)
+        .iter()
+        .map(|l| l.target().raw().to_owned())
+        .collect();
+    assert_eq!(urls, ["https://x.com/a"]);
+}

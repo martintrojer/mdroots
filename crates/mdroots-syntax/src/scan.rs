@@ -293,7 +293,7 @@ impl Seg<'_> {
         let b = text.as_bytes();
         let mut found = Vec::new();
         let mut i = 0;
-        while let Some(p) = text[i..].find('{') {
+        while let Some(p) = memchr::memchr(b'{', &b[i..]) {
             let at = i + p;
             i = at + 1;
             let hit = if b[at..].starts_with(b"{{<") || b[at..].starts_with(b"{{%") {
@@ -322,10 +322,21 @@ impl Seg<'_> {
     fn footnotes(&mut self) {
         let off = self.seg.start;
         let text = self.text();
+        let b = text.as_bytes();
+        if b.len() < 4 {
+            return;
+        }
         let mut found = Vec::new();
         let mut i = 0;
-        while let Some(p) = text[i..].find("[^") {
-            let at = i + p;
+        while i + 1 < b.len()
+            && let Some(p) = memchr::memchr(b'^', &b[i + 1..])
+        {
+            let caret = i + 1 + p;
+            if b[caret - 1] != b'[' {
+                i = caret + 1;
+                continue;
+            }
+            let at = caret - 1;
             i = at + 2;
             let rest = &text[at + 2..];
             let Some(len) = rest.find(|c: char| c == ']' || c == '[' || c.is_whitespace()) else {
@@ -357,22 +368,31 @@ impl Seg<'_> {
     fn urls(&mut self) {
         let off = self.seg.start;
         let text = self.text();
+        let b = text.as_bytes();
+        if b.len() < 8 {
+            return;
+        }
         let mut found = Vec::new();
         let mut i = 0;
-        while let Some(p) = text[i..].find("http") {
-            let at = i + p;
-            i = at + 4;
-            let rest = &text[at..];
-            let scheme = if rest.starts_with("https://") {
-                8
-            } else if rest.starts_with("http://") {
-                7
+        while let Some(p) = memchr::memchr(b':', &b[i..]) {
+            let colon = i + p;
+            if !b[colon + 1..].starts_with(b"//") {
+                i = colon + 1;
+                continue;
+            }
+            let (at, scheme) = if colon >= 5 && &b[colon - 5..colon] == b"https" {
+                (colon - 5, 8)
+            } else if colon >= 4 && &b[colon - 4..colon] == b"http" {
+                (colon - 4, 7)
             } else {
+                i = colon + 3;
                 continue;
             };
             if self.before(off + at).is_some_and(char::is_alphanumeric) {
+                i = colon + 3;
                 continue;
             }
+            let rest = &text[at..];
             let len = rest
                 .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`'))
                 .unwrap_or(rest.len());
@@ -396,9 +416,19 @@ impl Seg<'_> {
         let off = self.seg.start;
         let text = self.text();
         let colon = opts.colon_tags && opts.dialect != Dialect::Org;
+        let hash = opts.hashtags || opts.multiword_tags;
+        if !colon && !hash {
+            return;
+        }
+        let b = text.as_bytes();
         let mut found: Vec<Tag> = Vec::new();
         let mut i = 0;
-        while let Some(p) = text[i..].find(['#', ':']) {
+        while let Some(p) = match (hash, colon) {
+            (true, true) => memchr::memchr2(b'#', b':', &b[i..]),
+            (true, false) => memchr::memchr(b'#', &b[i..]),
+            (false, true) => memchr::memchr(b':', &b[i..]),
+            (false, false) => None,
+        } {
             let at = i + p;
             i = at + 1;
             let tag_start = self
@@ -407,7 +437,7 @@ impl Seg<'_> {
             if !tag_start {
                 continue;
             }
-            if text.as_bytes()[at] == b':' {
+            if b[at] == b':' {
                 if colon && let Some((tags, end)) = colon_tags(text, at) {
                     found.extend(tags.into_iter().map(|r| Tag {
                         name: text[r.start + 1..r.end].to_owned(),
@@ -451,8 +481,21 @@ impl Seg<'_> {
     fn bare_paths(&mut self) {
         let off = self.seg.start;
         let text = self.text();
+        let b = text.as_bytes();
         let mut found = Vec::new();
-        for (s, tok) in tokens(text) {
+        let mut cursor = 0;
+        while let Some(rel) = memchr::memchr2(b'/', b'.', &b[cursor..]) {
+            let hit = cursor + rel;
+            let s = text[cursor..hit]
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| c.is_whitespace())
+                .map_or(cursor, |(ws, c)| cursor + ws + c.len_utf8());
+            let e = text[hit + 1..]
+                .find(char::is_whitespace)
+                .map_or(text.len(), |n| hit + 1 + n);
+            cursor = e;
+            let tok = &text[s..e];
             let lead = tok.len()
                 - tok
                     .trim_start_matches(['(', '[', '"', '\'', '<', '*'])
@@ -581,19 +624,6 @@ fn bare_path_like(t: &str) -> bool {
     }
     t.rsplit_once('.').is_some_and(|(stem, ext)| {
         !stem.is_empty() && BARE_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))
-    })
-}
-
-/// Maximal runs of non-whitespace with their offsets.
-fn tokens(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    let mut rest = 0;
-    std::iter::from_fn(move || {
-        let s = rest + text[rest..].find(|c: char| !c.is_whitespace())?;
-        let e = text[s..]
-            .find(char::is_whitespace)
-            .map_or(text.len(), |n| s + n);
-        rest = e;
-        Some((s, &text[s..e]))
     })
 }
 
