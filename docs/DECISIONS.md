@@ -149,8 +149,9 @@ code exists.
 - Links are resolved at query time, never stored (D9), so adding or
   renaming a doc never rewrites its referrers' rows.
 - Writes go in small committed batches, published through `change_log`;
-  the [FTS5](https://sqlite.org/fts5.html) table is updated in the same
-  transaction.
+  the [FTS5](https://sqlite.org/fts5.html) table is populated lazily on
+  the first search in resumable short transactions and then maintained
+  inline in the same transaction as `files`.
 - A corrupt file is never renamed or unlinked: the reconciler builds a new
   generation and `open_for` never fails on a corrupt cache
   ([index spec §1.6](specs/index.md#16-failures-and-races)).

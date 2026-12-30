@@ -62,7 +62,7 @@ One writer per root (the flock reconciler), readers never write, no daemon (D3).
 
 ### 1.2 Schema
 
-`SCHEMA = 2` (`crates/mdroots-index/src/db.rs`), created with `CREATE … IF NOT EXISTS` in one `BEGIN IMMEDIATE` by the first process to open the DB:
+`SCHEMA = 3` (`crates/mdroots-index/src/db.rs`), created with `CREATE … IF NOT EXISTS` in one `BEGIN IMMEDIATE` by the first process to open the DB:
 ```sql
 files(id INTEGER PRIMARY KEY AUTOINCREMENT,   -- ids never reused
       path TEXT UNIQUE NOT NULL,              -- root-relative, '/'-separated
@@ -70,20 +70,28 @@ files(id INTEGER PRIMARY KEY AUTOINCREMENT,   -- ids never reused
       content BLOB NOT NULL,                  -- the file's bytes
       indexed_at)                             -- ms since the epoch
 change_log(seq INTEGER PRIMARY KEY AUTOINCREMENT, path, kind)   -- add | mod | del
-meta(key PRIMARY KEY, value)                  -- schema, generation (16 random hex digits, set at creation)
+meta(key PRIMARY KEY, value)                  -- schema, generation (16 random hex digits, set at creation), fts_complete ('0'|'1'), fts_last_id
 fts USING fts5(path UNINDEXED, body,          -- rowid = files.id; body = the content as lossy UTF-8
     tokenize = 'unicode61 remove_diacritics 2')
 ```
-A different `meta.schema` is reported corrupt. Every write transaction trims `change_log` to its newest 10,000 entries. `SCHEMA` versions only the per-root DB (`roots/<id>.v2.db`); the registry has its own version (`roots.v1.db`).
+A different `meta.schema` is reported corrupt. Every write transaction trims `change_log` to its newest 10,000 entries. `SCHEMA` versions only the per-root DB (`roots/<id>.v3.db`); the registry has its own version (`roots.v1.db`).
 
 **Full-text table.** The [FTS5](https://sqlite.org/fts5.html) table `fts`
-is written in the same transaction as `files`: an upsert deletes and
-re-inserts the row, a remove deletes it, a stat update leaves it.
+is populated lazily on the first reconciler search (`IndexDb::ensure_fts`)
+in resumable short `BEGIN IMMEDIATE` transactions (≤ 200 rows or ≤ 50 ms
+each, updating `meta.fts_last_id` in the same transaction and setting
+`meta.fts_complete = '1'` when no rows remain). While `fts_complete = '0'`,
+`IndexDb::apply` skips FTS writes when `fts_last_id = 0` and maintains only
+rows with `id <= fts_last_id` during a partial fill; once
+`fts_complete = '1'`, `apply` maintains `fts` inline in the same
+transaction as `files` (an upsert deletes and re-inserts the row, a remove
+deletes it, a stat update leaves it).
 `IndexDb::search(query, limit)` takes plain text, never FTS5 syntax: split
 on whitespace, drop terms without a letter or digit, quote each term (so
 `AND`, `NEAR(`, `-x` or `"` match as text), AND them, last term also a
 prefix. Ranked by `bm25`, then path, each with an FTS5 `snippet()` of ~12
-tokens. Only the reconciler writes it; readers:
+tokens. Only the reconciler writes it; if `ensure_fts` is incomplete or
+fails, `Workspace::full_text` falls back to its naive scan. Readers:
 [library §3.2](library.md#32-a-workspace-mdroots).
 
 **File version** = `fstat` of the fd the content was read from (`stat`,
@@ -216,8 +224,8 @@ Common: `nvim file.md` then `:q` after 2 s, CI, commit-message editors.
 | Reconciler stopped (SIGSTOP) | peers still open and answer from the DB without waiting (fixture 18). Stale-reconciler warning: [planned](#background-work) |
 | `SQLITE_BUSY` | `busy_timeout` 2 s on every connection |
 | Cache dir deleted under a running process | the next process recreates it as reconciler; the old one serves from memory (fixture 16) |
-| Different schema | separate files by name (`<id>.v1.db`, `<id>.v2.db`); a file with a different `meta.schema` is `Corrupt`. GC deletes old-schema files (§1.7) |
-| DB corruption | the reconciler runs `PRAGMA quick_check` on opening the DB or taking it over on promotion. On failure, or `Corrupt` from opening or mid-sync, it builds a new generation `<id>.v2-<gen8>.db` (`gen8` = first 8 hex digits of its new `meta.generation`), fills it, and writes it to the registry's `db_file` only after that first sync succeeds. The corrupt file is never renamed or unlinked while open; GC deletes it later. A peer opening a corrupt file serves from an empty in-memory stand-in (like a peer of an empty DB); `open_for` never fails. On `refresh` and `refresh_paths` every process re-reads the registry row and reopens if it names another file ([roots §7](roots.md#7-fixtures), fixture 15) |
+| Different schema | separate files by name (`<id>.v2.db`, `<id>.v3.db`); a file with a different `meta.schema` is `Corrupt`. GC deletes old-schema files (§1.7) |
+| DB corruption | the reconciler runs `PRAGMA quick_check` on opening the DB or taking it over on promotion. On failure, or `Corrupt` from opening or mid-sync, it builds a new generation `<id>.v3-<gen8>.db` (`gen8` = first 8 hex digits of its new `meta.generation`), fills it, and writes it to the registry's `db_file` only after that first sync succeeds. The corrupt file is never renamed or unlinked while open; GC deletes it later. A peer opening a corrupt file serves from an empty in-memory stand-in (like a peer of an empty DB); `open_for` never fails. On `refresh` and `refresh_paths` every process re-reads the registry row and reopens if it names another file ([roots §7](roots.md#7-fixtures), fixture 15) |
 | GC while peers run | GC deletes a root's DB files only while holding `LOCK_EX\|LOCK_NB` on its `.open`; a process with the root open holds `LOCK_SH`, so the root waits for the next run (fixture 14) |
 
 ### 1.7 Files and connections

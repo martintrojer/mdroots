@@ -414,13 +414,13 @@ fn roots_explains_the_choice() {
 }
 
 /// The root id in the DB path is time-based:
-/// `<TMP>/cache/mdroots/roots/<id>.v2.db` -> `<CACHE>/roots/<ID>.v2.db`.
+/// `<TMP>/cache/mdroots/roots/<id>.v3.db` -> `<CACHE>/roots/<ID>.v3.db`.
 fn redact_cache(s: &str) -> String {
     s.lines()
         .map(
             |l| match l.strip_prefix("cache: <TMP>/cache/mdroots/roots/") {
-                Some(rest) if rest.ends_with(".v2.db") => {
-                    "cache: <CACHE>/roots/<ID>.v2.db".to_owned()
+                Some(rest) if rest.ends_with(".v3.db") => {
+                    "cache: <CACHE>/roots/<ID>.v3.db".to_owned()
                 }
                 _ => l.to_owned(),
             },
@@ -526,7 +526,7 @@ fn search_a_file_searches_its_root_through_the_db() {
     let dbs: Vec<_> = fs::read_dir(v.canon.join("search-cache/roots"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".v2.db"))
+        .filter(|n| n.ends_with(".v3.db"))
         .collect();
     assert_eq!(dbs.len(), 1, "{dbs:?}");
 }
