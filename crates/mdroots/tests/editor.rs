@@ -1131,3 +1131,213 @@ fn rename_nested_folder_destinations_use_the_deepest() {
         Some(p("/v/z/new.md"))
     );
 }
+
+#[test]
+fn rename_notes_swap_exchanges_two_notes() {
+    let files = [
+        ("/v/.mdroots", ""),
+        ("/v/a.md", "# Alpha\n\n[to b](b.md)\n"),
+        ("/v/b.md", "# Beta\n\n[to a](a.md)\n"),
+        ("/v/top.md", "[a](a.md) [b](b.md) [[a]] [[b]]\n"),
+    ];
+    let ws = open(&files, "/v/top.md");
+    let got = rename_many(&ws, &[("/v/a.md", "/v/b.md"), ("/v/b.md", "/v/a.md")]);
+    assert_eq!(
+        got,
+        [
+            (p("/v/a.md"), "# Alpha\n\n[to b](a.md)\n".to_owned()),
+            (p("/v/b.md"), "# Beta\n\n[to a](b.md)\n".to_owned()),
+            (
+                p("/v/top.md"),
+                "[a](b.md) [b](a.md) [[b]] [[a]]\n".to_owned()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn rename_notes_chain_moves_a_to_b_to_c() {
+    let files = [
+        ("/v/.mdroots", ""),
+        ("/v/a.md", "# A\n\n[to b](b.md)\n"),
+        ("/v/b.md", "# B\n\n[to a](a.md)\n"),
+        ("/v/top.md", "[a](a.md) [b](b.md) [[a]] [[b]]\n"),
+    ];
+    let ws = open(&files, "/v/top.md");
+    let got = rename_many(&ws, &[("/v/a.md", "/v/b.md"), ("/v/b.md", "/v/c.md")]);
+    assert_eq!(
+        got,
+        [
+            (p("/v/a.md"), "# A\n\n[to b](c.md)\n".to_owned()),
+            (p("/v/b.md"), "# B\n\n[to a](b.md)\n".to_owned()),
+            (
+                p("/v/top.md"),
+                "[a](b.md) [b](c.md) [[b]] [[c]]\n".to_owned()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn rename_notes_destination_collision_lowest_source_wins() {
+    // Case 1: moved `a.md` (< `b.md`) collides with unmoved `b.md` -> `a.md` wins.
+    // `a.md` carries `permalink: /target`, which shadows `/target` in the post-move
+    // overlay so `[x](/old)` moving to `target.md` cannot land on `/target` and
+    // falls back to file-relative `target`.
+    let ws = open(
+        &[
+            ("/v/.mdroots", ""),
+            ("/v/a.md", "---\npermalink: /target\n---\n# A\n"),
+            ("/v/b.md", "# B\n"),
+            ("/v/old.md", "# Old\n"),
+            ("/v/top.md", "[x](/old)\n"),
+        ],
+        "/v/top.md",
+    );
+    let got = rename_many(
+        &ws,
+        &[("/v/a.md", "/v/b.md"), ("/v/old.md", "/v/target.md")],
+    );
+    assert_eq!(got, [(p("/v/top.md"), "[x](target)\n".to_owned())]);
+
+    // Case 2: moved `z.md` (> `b.md`) collides with unmoved `b.md` -> unmoved `b.md`
+    // wins, so `z.md`'s `permalink: /target` is dropped and `[x](/old)` lands on
+    // `/target` directly.
+    let ws = open(
+        &[
+            ("/v/.mdroots", ""),
+            ("/v/b.md", "# B\n"),
+            ("/v/z.md", "---\npermalink: /target\n---\n# Z\n"),
+            ("/v/old.md", "# Old\n"),
+            ("/v/top.md", "[x](/old)\n"),
+        ],
+        "/v/top.md",
+    );
+    let got = rename_many(
+        &ws,
+        &[("/v/z.md", "/v/b.md"), ("/v/old.md", "/v/target.md")],
+    );
+    assert_eq!(got, [(p("/v/top.md"), "[x](/target)\n".to_owned())]);
+
+    // Case 3: two moved notes `a.md` and `b.md` collide at `c.md` -> `a.md` wins.
+    let ws = open(
+        &[
+            ("/v/.mdroots", ""),
+            ("/v/a.md", "# A\n"),
+            ("/v/b.md", "# B\n"),
+            ("/v/top.md", "[a](a.md) [b](b.md)\n"),
+        ],
+        "/v/top.md",
+    );
+    let got = rename_many(&ws, &[("/v/a.md", "/v/c.md"), ("/v/b.md", "/v/c.md")]);
+    assert_eq!(got, [(p("/v/top.md"), "[a](c.md) [b](c.md)\n".to_owned())]);
+}
+
+#[test]
+fn rename_md_to_org_updates_dialect_and_keys() {
+    let files = [
+        ("/v/.mdroots", ""),
+        (
+            "/v/notes/item.md",
+            "* Heading\n:PROPERTIES:\n:ID: item-org-id\n:END:\n\n[[file:../top.md][Top]]\n",
+        ),
+        (
+            "/v/top.md",
+            "[item](notes/item.md) [[notes/item.md]] [[item]]\n",
+        ),
+    ];
+    let ws = open(&files, "/v/top.md");
+    let got = rename(&ws, "/v/notes/item.md", "/v/archive/item.org");
+    assert_eq!(
+        got,
+        [(
+            p("/v/top.md"),
+            "[item](archive/item.org) [[archive/item.org]] [[item]]\n".to_owned()
+        )]
+    );
+    let after = open(
+        &[
+            ("/v/.mdroots", ""),
+            (
+                "/v/archive/item.org",
+                "* Heading\n:PROPERTIES:\n:ID: item-org-id\n:END:\n\n[[file:../top.md][Top]]\n",
+            ),
+            (
+                "/v/top.md",
+                "[item](archive/item.org) [[archive/item.org]] [[item]]\n",
+            ),
+        ],
+        "/v/top.md",
+    );
+    assert_eq!(
+        after
+            .backlinks(Path::new("/v/archive/item.org"))
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn rename_folder_with_unindexed_attachment_links_from_unmoved_notes() {
+    // `other.md` has NO backlink to any moved note — only an unindexed
+    // attachment link under `docs/`. Folder moves must still scan and rewrite it.
+    let files = [
+        ("/v/.mdroots", ""),
+        ("/v/docs/note.md", "# Note\n"),
+        ("/v/docs/diagram.svg", "<svg/>"),
+        ("/v/other.md", "See ![diag](docs/diagram.svg)\n"),
+    ];
+    let ws = open(&files, "/v/other.md");
+    let got = rename_many(&ws, &[("/v/docs", "/v/archive")]);
+    assert_eq!(
+        got,
+        [(
+            p("/v/other.md"),
+            "See ![diag](archive/diagram.svg)\n".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn rename_stem_collision_created_and_resolved() {
+    // Created collision: `sub/b.md` -> `sub/a.md` collides with root `a.md`,
+    // so bare `[[b]]` must become a path `[[sub/a]]`.
+    let ws = open(
+        &[
+            ("/v/.mdroots", ""),
+            ("/v/a.md", "# Root A\n"),
+            ("/v/sub/b.md", "# Sub B\n"),
+            ("/v/top.md", "[[b]]\n"),
+        ],
+        "/v/top.md",
+    );
+    let got = rename(&ws, "/v/sub/b.md", "/v/sub/a.md");
+    assert_eq!(got, [(p("/v/top.md"), "[[sub/a]]\n".to_owned())]);
+
+    // Resolved collision: root `dup.md` and `sub/dup.md` share stem `dup`.
+    // Moving only `dup.md` -> `archive/dup.md` leaves the stem shared, so
+    // `[[dup]]` must become `[[archive/dup]]`.
+    let ws = open(
+        &[
+            ("/v/.mdroots", ""),
+            ("/v/dup.md", "# Root Dup\n"),
+            ("/v/sub/dup.md", "# Sub Dup\n"),
+            ("/v/top.md", "[[dup]]\n"),
+        ],
+        "/v/top.md",
+    );
+    let got = rename(&ws, "/v/dup.md", "/v/archive/dup.md");
+    assert_eq!(got, [(p("/v/top.md"), "[[archive/dup]]\n".to_owned())]);
+
+    // Moving `sub/dup.md` -> `sub/other.md` at the same time resolves the
+    // stem collision, so `[[dup]]` stays bare `[[dup]]` (no edit needed).
+    let got = rename_many(
+        &ws,
+        &[
+            ("/v/dup.md", "/v/archive/dup.md"),
+            ("/v/sub/dup.md", "/v/sub/other.md"),
+        ],
+    );
+    assert!(got.is_empty(), "expected no edits, got {got:?}");
+}
