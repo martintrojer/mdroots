@@ -2,7 +2,7 @@
 //! links (with `#+LINK` abbreviations), keywords, property drawers, tags
 //! and code regions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::model::{
@@ -94,7 +94,7 @@ pub(crate) fn parse_org(src: &str) -> (Vec<Element>, Regions, Option<Frontmatter
     });
 
     // The body.
-    let mut used_slugs = HashSet::new();
+    let mut slugger = slug::Slugger::new();
     while i < lines.len() {
         let l = &lines[i];
         let t = text(l);
@@ -103,7 +103,7 @@ pub(crate) fn parse_org(src: &str) -> (Vec<Element>, Regions, Option<Frontmatter
             regions.push(l.start..l.end, Context::Heading);
             scan_lines.push((l.start..l.text_end, Context::Heading));
             let (level, title, tags) = heading(src, &t[stars + 1..], stars);
-            let slug = slug::unique(&slug::github(&title), &mut used_slugs);
+            let slug = slugger.unique(&slug::github(&title));
             let mut heading = Heading::new(level, title, slug, l.start..l.end);
             i += 1;
             // An optional planning line, then a property drawer.
@@ -394,10 +394,20 @@ fn find_links(s: &str) -> Vec<RawLink> {
         let t0 = open + 2;
         let Some(q) = s[t0..].find(']') else { break };
         let t1 = t0 + q;
-        i = open + 1;
-        if t1 == t0 || s[t0..t1].contains('[') {
+        if t1 == t0 {
+            i = open + 1;
             continue;
         }
+        if let Some(rel) = s[t0..t1].rfind('[') {
+            let lb = t0 + rel;
+            i = if lb > 0 && s.as_bytes()[lb - 1] == b'[' {
+                lb - 1
+            } else {
+                lb
+            };
+            continue;
+        }
+        i = open + 1;
         let after = &s[t1..];
         if after.starts_with("]]") {
             out.push(RawLink {
@@ -408,15 +418,14 @@ fn find_links(s: &str) -> Vec<RawLink> {
             i = t1 + 2;
         } else if after.starts_with("][") {
             let d0 = t1 + 2;
-            if let Some(r) = s[d0..].find("]]") {
-                let d1 = d0 + r;
-                out.push(RawLink {
-                    range: open..d1 + 2,
-                    target: t0..t1,
-                    desc: Some(d0..d1),
-                });
-                i = d1 + 2;
-            }
+            let Some(r) = s[d0..].find("]]") else { break };
+            let d1 = d0 + r;
+            out.push(RawLink {
+                range: open..d1 + 2,
+                target: t0..t1,
+                desc: Some(d0..d1),
+            });
+            i = d1 + 2;
         }
     }
     out

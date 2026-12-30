@@ -295,3 +295,34 @@ fn detect_dialect() {
         Dialect::Markdown
     );
 }
+
+#[test]
+fn find_links_bracket_edge_cases_and_pathological_inputs() {
+    // Non-ASCII UTF-8 char immediately before `[` inside unclosed target must not panic.
+    let doc = org("[[é[b]\n");
+    assert!(org_links(&doc).is_empty());
+
+    // Inner `[[b]]` after unclosed outer `[[a ` must still be found.
+    let l = one_link("[[a [[b]]\n");
+    assert_eq!(l.target().raw(), "b");
+
+    // `[[` inside a link description is preserved verbatim.
+    let src = "[[a][b [[c]]\n";
+    let doc = org(src);
+    let ls = org_links(&doc);
+    assert_eq!(ls.len(), 1);
+    assert_eq!(ls[0].target().raw(), "a");
+    assert_eq!(ls[0].label(), Some("b [[c"));
+    assert_eq!(&src[ls[0].text_range.clone()], "b [[c");
+
+    // Pathological: many unclosed `[[a][b ` without `]]`.
+    let unclosed = "[[a][b ".repeat(10_000);
+    let doc = org(&unclosed);
+    assert!(org_links(&doc).is_empty());
+
+    // Pathological: many `[[a ` before a single `]`.
+    let mut nested = "[[a ".repeat(10_000);
+    nested.push(']');
+    let doc = org(&nested);
+    assert!(org_links(&doc).is_empty());
+}

@@ -2,7 +2,6 @@
 //! reference definitions and the frontmatter block; then the liberal scan.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -89,7 +88,7 @@ fn markdown_with(src: &str, unfenced: bool) -> MarkdownPass {
     let mut links: Vec<Link> = Vec::new();
     let mut open: Vec<Open> = Vec::new();
     let mut heading: Option<OpenHeading> = None;
-    let mut used_slugs = HashSet::new();
+    let mut slugger = slug::Slugger::new();
     let mut html_block: Option<usize> = None;
     let mut fm_block: Option<(Range<usize>, FrontmatterFormat)> = None;
     if let Some((range, format)) = empty {
@@ -124,7 +123,7 @@ fn markdown_with(src: &str, unfenced: bool) -> MarkdownPass {
             Event::End(TagEnd::Heading(_)) => {
                 if let Some(o) = heading.take() {
                     // Always from the text; an explicit `{#id}` stays in `id`.
-                    let slug = slug::unique(&slug::github(&o.text), &mut used_slugs);
+                    let slug = slugger.unique(&slug::github(&o.text));
                     let mut h = Heading::new(o.level, o.text, slug, o.range);
                     if let Some(id) = o.id {
                         h.set_id(&id);
