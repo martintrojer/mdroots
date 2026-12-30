@@ -806,9 +806,6 @@ fn html_link_cached(
         visited.clear();
     }
     let mut hit: Option<Range<usize>> = None;
-    // Positions in `visited[no_want_from..]` have no non-empty `want` attribute
-    // seen after them in this scan.
-    let mut no_want_from = 0usize;
     loop {
         while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
@@ -829,8 +826,8 @@ fn html_link_cached(
                     mark_html_failed(failed, b.len(), visited, HTML_FAIL_UNCLOSED);
                     return None;
                 }
-                if hit.as_ref().is_none_or(|v| v.is_empty()) && (f & fail_flag != 0) {
-                    mark_html_failed(failed, b.len(), &visited[no_want_from..], fail_flag);
+                if hit.is_none() && (f & fail_flag != 0) {
+                    mark_html_failed(failed, b.len(), visited, fail_flag);
                     return None;
                 }
             }
@@ -875,20 +872,19 @@ fn html_link_cached(
                 s..i
             }
         };
-        if attr.eq_ignore_ascii_case(want) {
-            if !val.is_empty()
-                && let Some((_, visited)) = cache.as_ref()
-            {
-                no_want_from = visited.len();
+        if attr.eq_ignore_ascii_case(want) && hit.is_none() {
+            if val.is_empty() {
+                if let Some((failed, visited)) = cache {
+                    mark_html_failed(failed, b.len(), visited, fail_flag);
+                }
+                return None;
             }
-            if hit.is_none() {
-                hit = Some(val);
-            }
+            hit = Some(val);
         }
     }
-    let Some(val) = hit.filter(|v| !v.is_empty()) else {
+    let Some(val) = hit else {
         if let Some((failed, visited)) = cache {
-            mark_html_failed(failed, b.len(), &visited[no_want_from..], fail_flag);
+            mark_html_failed(failed, b.len(), visited, fail_flag);
         }
         return None;
     };

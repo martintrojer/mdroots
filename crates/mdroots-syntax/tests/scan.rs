@@ -458,6 +458,17 @@ fn html_link_edge_cases_and_pathological_inputs() {
     let doc = md(&empty_href);
     check_ranges(&doc);
     assert!(of_kind(&doc, LinkKind::Html).is_empty());
+
+    // Pathological: many `<a href="" ` followed by a valid `<a href="x">`.
+    let empty_then_valid = format!(
+        "<div>\n{}<a href=\"x\">\n</div>\n",
+        "<a href=\"\" ".repeat(10_000)
+    );
+    let doc = md(&empty_then_valid);
+    check_ranges(&doc);
+    let ls = of_kind(&doc, LinkKind::Html);
+    assert_eq!(ls.len(), 1);
+    assert_eq!(ls[0].target().raw(), "x");
 }
 
 mod fuzz {
