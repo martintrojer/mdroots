@@ -164,8 +164,12 @@ pub(crate) fn parse_org(src: &str) -> (Vec<Element>, Regions, Option<Frontmatter
                 Context::InlineCode,
             );
         }
+        let mut si = 0;
         for raw in links {
-            if spans.iter().any(|s| s.contains(&raw.range.start)) {
+            while si < spans.len() && spans[si].end <= raw.range.start {
+                si += 1;
+            }
+            if spans.get(si).is_some_and(|s| s.contains(&raw.range.start)) {
                 continue;
             }
             elements.push(Element::Link(org_link(

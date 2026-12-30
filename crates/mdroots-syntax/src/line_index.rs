@@ -24,6 +24,20 @@ impl PositionEncoding {
     }
 }
 
+/// Lines longer than this many bytes get periodic `(utf16, utf32)` column
+/// checkpoints so `line_col` stays O(1) even on huge single-line files.
+const CHECKPOINT_STRIDE: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct LineCheckpoint {
+    /// Byte offset in the document (char boundary, strictly inside a long line).
+    byte: usize,
+    /// Cumulative UTF-16 code units from the line start to `byte`.
+    utf16: u32,
+    /// Cumulative UTF-32 code points from the line start to `byte`.
+    utf32: u32,
+}
+
 /// Precomputed line starts of one text. The text itself is not kept:
 /// [`line_col`](Self::line_col) and [`offset`](Self::offset) take it again,
 /// and it must be the text the index was built from.
@@ -31,14 +45,40 @@ impl PositionEncoding {
 pub struct LineIndex {
     /// Byte offset of the start of each line; `starts[0] == 0`.
     starts: Vec<usize>,
+    /// Sorted by `byte`; empty (no allocation) when every line is at most
+    /// `CHECKPOINT_STRIDE` bytes.
+    checkpoints: Vec<LineCheckpoint>,
 }
 
 impl LineIndex {
     pub fn new(text: &str) -> Self {
-        let starts = std::iter::once(0)
+        let starts: Vec<usize> = std::iter::once(0)
             .chain(text.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
-        LineIndex { starts }
+        let mut checkpoints = Vec::new();
+        for (i, &start) in starts.iter().enumerate() {
+            let end = starts.get(i + 1).map_or(text.len(), |&next| next - 1);
+            if end - start <= CHECKPOINT_STRIDE {
+                continue;
+            }
+            let mut utf16 = 0u32;
+            let mut next_mark = CHECKPOINT_STRIDE;
+            for (utf32, (rel_byte, c)) in text[start..end].char_indices().enumerate() {
+                if rel_byte >= next_mark {
+                    checkpoints.push(LineCheckpoint {
+                        byte: start + rel_byte,
+                        utf16,
+                        utf32: utf32 as u32,
+                    });
+                    next_mark = rel_byte + CHECKPOINT_STRIDE;
+                }
+                utf16 += c.len_utf16() as u32;
+            }
+        }
+        LineIndex {
+            starts,
+            checkpoints,
+        }
     }
 
     /// Zero-based (line, column) of `offset`. The offset is clamped to the
@@ -47,7 +87,27 @@ impl LineIndex {
         let b = floor_char_boundary(text, offset);
         let line = self.starts.partition_point(|&s| s <= b) - 1;
         let start = self.starts[line];
-        let col = text[start..b].chars().map(|c| enc.width(c)).sum();
+        if enc == PositionEncoding::Utf8 {
+            return (line as u32, (b - start) as u32);
+        }
+        let (mut scan_from, mut col) = (start, 0u32);
+        if b - start > CHECKPOINT_STRIDE && !self.checkpoints.is_empty() {
+            let idx = self.checkpoints.partition_point(|cp| cp.byte <= b);
+            if idx > 0 {
+                let cp = self.checkpoints[idx - 1];
+                if cp.byte > start {
+                    scan_from = cp.byte;
+                    col = match enc {
+                        PositionEncoding::Utf16 => cp.utf16,
+                        PositionEncoding::Utf32 => cp.utf32,
+                        PositionEncoding::Utf8 => unreachable!(),
+                    };
+                }
+            }
+        }
+        for c in text[scan_from..b].chars() {
+            col += enc.width(c);
+        }
         (line as u32, col)
     }
 

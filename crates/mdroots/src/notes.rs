@@ -277,13 +277,14 @@ impl Workspace {
         let Some(doc) = store.document(&rel) else {
             return Ok(Vec::new());
         };
+        let mut cached = None;
         Ok(store
             .backlinks(&rel)
             .into_iter()
             .filter(|(from, _)| *from != rel)
             .filter_map(|(from, l)| {
                 let i = heading_index(doc, l.target().anchor()?)?;
-                Some((i, self.backlink(&store, from, &l)?))
+                Some((i, self.backlink(&store, from, &l, &mut cached)?))
             })
             .collect())
     }

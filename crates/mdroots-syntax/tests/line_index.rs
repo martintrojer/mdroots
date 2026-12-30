@@ -132,3 +132,53 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn long_multibyte_line_matches_naive_walk() {
+    // >10 KiB single line mixing ASCII, 2-byte `é`, 3-byte `日`, 4-byte `😀`,
+    // followed by a short line to exercise checkpoint boundaries across lines.
+    let unit = "aé日😀b";
+    let long_line = unit.repeat(1200); // 1200 * 11 = 13,200 bytes > 10 KiB
+    let src = format!("{long_line}\nshort é😀\n");
+    assert!(long_line.len() > 10 * 1024);
+
+    let idx = LineIndex::new(&src);
+
+    let naive = |offset: usize, enc: PositionEncoding| -> (u32, u32) {
+        let mut b = offset.min(src.len());
+        while !src.is_char_boundary(b) {
+            b -= 1;
+        }
+        let line_start = src[..b].rfind('\n').map_or(0, |i| i + 1);
+        let line = src[..line_start].bytes().filter(|&x| x == b'\n').count() as u32;
+        let col: u32 = src[line_start..b]
+            .chars()
+            .map(|c| match enc {
+                Utf8 => c.len_utf8() as u32,
+                Utf16 => c.len_utf16() as u32,
+                Utf32 => 1,
+            })
+            .sum();
+        (line, col)
+    };
+
+    // Sample around every 1 KiB checkpoint (including mid-char offsets) plus
+    // start, end, past-EOF, and the trailing short line.
+    let mut offsets: Vec<usize> = (0usize..=14)
+        .flat_map(|k| {
+            let base = k * 1024;
+            base.saturating_sub(6)..=base.saturating_add(6)
+        })
+        .collect();
+    offsets.extend(long_line.len() - 4..=src.len() + 5);
+
+    for offset in offsets {
+        for enc in [Utf8, Utf16, Utf32] {
+            assert_eq!(
+                idx.line_col(&src, offset, enc),
+                naive(offset, enc),
+                "offset={offset} enc={enc:?}"
+            );
+        }
+    }
+}
