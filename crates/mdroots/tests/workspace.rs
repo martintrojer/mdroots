@@ -554,6 +554,39 @@ fn tags_group_case_insensitively_under_the_most_common_spelling() {
 }
 
 #[test]
+fn tags_duplicate_in_one_note_counts_once_and_tie_picks_first_spelling() {
+    let (_tmp, _root, ws) = temp_repo(&[
+        ("a.md", "# A\n#Alpha #Alpha #alpha\n"),
+        ("b.md", "# B\n#alpha #alpha\n"),
+        ("c.md", "# C\n#Beta #beta\n"),
+    ]);
+    // In a.md: Alpha (1) and alpha (1); in b.md: alpha (1) -> alpha has 2 notes, Alpha has 1.
+    // Total notes for alpha: 2 (a.md and b.md).
+    // In c.md: Beta (1) and beta (1) tie -> first spelling seen (`Beta`) wins; 1 note.
+    assert_eq!(ws.tags(), [("alpha".to_owned(), 2), ("Beta".to_owned(), 1)]);
+}
+
+#[test]
+fn line_cols_matches_line_col_and_errors_for_unindexed() {
+    let (_tmp, root, ws) = temp_repo(&[("a.md", "héllo\n😀 world\nthird\n")]);
+    let a = root.join("a.md");
+    let offsets = [0, 3, 7, 12, 18];
+    let batch = ws.line_cols(&a, &offsets, PositionEncoding::Utf32).unwrap();
+    let single: Vec<_> = offsets
+        .iter()
+        .map(|&off| ws.line_col(&a, off, PositionEncoding::Utf32).unwrap())
+        .collect();
+    assert_eq!(batch, single);
+
+    let missing = root.join("missing.md");
+    std::fs::write(&missing, b"binary\0file").unwrap();
+    let err = ws
+        .line_cols(&missing, &[0], PositionEncoding::Utf32)
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unsupported);
+}
+
+#[test]
 fn note_summary_created_prefers_the_frontmatter_date() {
     let (fs, probe) = both(&[
         ("/c/.mdroots", ""),

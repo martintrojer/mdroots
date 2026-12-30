@@ -365,16 +365,23 @@ fn check(out: &Out, args: &[String]) -> Result<Outcome, Error> {
             if files.contains_key(&f) {
                 continue;
             }
-            let mut v = Vec::new();
-            for d in ws.diagnostics(&f, &cancel)? {
-                let (line, col) = ws.line_col(&f, d.range.start, PositionEncoding::Utf32)?;
-                v.push((line, col, d));
+            let diags = ws.diagnostics(&f, &cancel)?;
+            if diags.is_empty() {
+                files.insert(f, Vec::new());
+                continue;
             }
+            let offsets: Vec<usize> = diags.iter().map(|d| d.range.start).collect();
+            let pos = ws.line_cols(&f, &offsets, PositionEncoding::Utf32)?;
+            let v: Vec<_> = pos
+                .into_iter()
+                .zip(diags)
+                .map(|((line, col), d)| (line, col, d))
+                .collect();
             files.insert(f, v);
         }
     }
     let mut counts = [0usize; 4];
-    let mut stdout = std::io::stdout().lock();
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
     for (f, diags) in &files {
         let mut diags: Vec<_> = diags.iter().collect();
         diags.sort_by_key(|(l, c, _)| (*l, *c));
@@ -397,6 +404,8 @@ fn check(out: &Out, args: &[String]) -> Result<Outcome, Error> {
             );
         }
     }
+    let _ = stdout.flush();
+    drop(stdout);
     if !quiet {
         let [e, w, i, h] = counts;
         eprintln!(
