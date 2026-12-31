@@ -461,23 +461,14 @@ fn a_buffer_opened_before_its_file_exists_is_served_once_saved() {
     c.request("textDocument/hover", json!({}));
     // The editor writes the file, then tells the server.
     v.write("new.md", text);
-    c.notify(
-        "textDocument/didSave",
-        json!({ "textDocument": { "uri": uri } }),
-    );
+    c.notify("textDocument/didSave", doc(&uri));
     let d = c.diagnostics(&uri);
     assert_eq!(codes(&d), ["broken-link"], "{d:?}");
-    let symbols = ok(c.request(
-        "textDocument/documentSymbol",
-        json!({ "textDocument": { "uri": uri } }),
-    ));
+    let symbols = ok(c.request("textDocument/documentSymbol", doc(&uri)));
     assert_eq!(symbols[0]["name"], "New", "{symbols:?}");
     // Its root opens in the background, as after a didOpen.
     c.ready(&uri);
-    let info = ok(c.request(
-        "workspace/executeCommand",
-        command("mdroots.info", json!([uri])),
-    ));
+    let info = run(&mut c, "mdroots.info", json!([uri]));
     let info = info.as_str().expect("mdroots.info text");
     assert!(
         info.starts_with(&format!("root: {}\n", v.dir.display())),
@@ -499,10 +490,7 @@ fn a_buffer_opened_before_its_file_exists_is_served_after_the_next_change() {
     let d = c.diagnostics(&uri);
     assert_eq!(codes(&d), ["broken-link"], "{d:?}");
     c.ready(&uri);
-    let symbols = ok(c.request(
-        "textDocument/documentSymbol",
-        json!({ "textDocument": { "uri": uri } }),
-    ));
+    let symbols = ok(c.request("textDocument/documentSymbol", doc(&uri)));
     assert_eq!(symbols[0]["name"], "New", "{symbols:?}");
     c.shutdown().unwrap();
 }
@@ -591,10 +579,7 @@ fn after_shutdown_only_exit_counts() {
     let r = c.request("shutdown", Value::Null);
     assert!(r.error.is_none(), "{r:?}");
     c.open(&v.uri("a.md"), &v.read("a.md"));
-    c.notify(
-        "textDocument/didSave",
-        json!({ "textDocument": { "uri": uri } }),
-    );
+    c.notify("textDocument/didSave", doc(&uri));
     let id = c.send_request("textDocument/hover", json!({}));
     // The next message is the error reply: the notifications did nothing.
     match c.recv() {
@@ -641,6 +626,10 @@ fn session(v: &Vault, caps: &str, open: &[&str]) -> Client {
         c.ready(&v.uri(rel));
     }
     c
+}
+
+fn doc(uri: &str) -> Value {
+    json!({ "textDocument": { "uri": uri } })
 }
 
 fn at(uri: &str, line: u32, character: u32) -> Value {
@@ -793,10 +782,7 @@ fn document_symbols_nest_by_level() {
     let v = Vault::corpus("zk-min");
     v.write("loose-note.md", LOOSE);
     let mut c = session(&v, UTF8, &["loose-note.md"]);
-    let r = ok(c.request(
-        "textDocument/documentSymbol",
-        json!({ "textDocument": { "uri": v.uri("loose-note.md") } }),
-    ));
+    let r = ok(c.request("textDocument/documentSymbol", doc(&v.uri("loose-note.md"))));
     let top = r.as_array().unwrap();
     assert_eq!(top.len(), 1);
     assert_eq!(top[0]["name"], "Loose note");
@@ -1195,10 +1181,7 @@ fn backlinks_command_skips_the_note_itself() {
     v.write("c.md", "Twice: [x](b) [y](b).\n");
     let mut c = session(&v, UTF8, &["b.md", "loose-note.md"]);
     let pos = json!({ "line": 0, "character": 0 });
-    let r = ok(c.request(
-        "workspace/executeCommand",
-        command("mdroots.backlinks", json!([v.uri("b.md"), pos])),
-    ));
+    let r = run(&mut c, "mdroots.backlinks", json!([v.uri("b.md"), pos]));
     // a.md, c.md (one per line), emoji.md, loose-note.md (one per line).
     assert_eq!(
         spots(&r),
@@ -1210,10 +1193,11 @@ fn backlinks_command_skips_the_note_itself() {
         ]
     );
     // The loose note links only to itself: no backlinks.
-    let r = ok(c.request(
-        "workspace/executeCommand",
-        command("mdroots.backlinks", json!([v.uri("loose-note.md"), pos])),
-    ));
+    let r = run(
+        &mut c,
+        "mdroots.backlinks",
+        json!([v.uri("loose-note.md"), pos]),
+    );
     assert_eq!(r, json!([]));
     c.shutdown().unwrap();
 }
@@ -1558,13 +1542,15 @@ fn graph_commands_on_a_lazy_root_fail_and_show_a_message() {
     let uri = v.uri("p.md");
     c.open(&uri, PENDING);
     assert_eq!(c.diagnostics(&uri).len(), 1);
-    let names = [
-        "mdroots.orphans",
-        "mdroots.missingBacklinks",
-        "mdroots.related",
+    // `mdroots.query` with a graph filter fails like the graph commands.
+    let commands = [
+        ("mdroots.orphans", json!([uri])),
+        ("mdroots.missingBacklinks", json!([uri])),
+        ("mdroots.related", json!([uri])),
+        ("mdroots.query", json!([uri, { "orphan": true }])),
     ];
-    for name in names {
-        let (r, seen) = c.request_seeing("workspace/executeCommand", command(name, json!([uri])));
+    for (name, args) in &commands {
+        let (r, seen) = c.request_seeing("workspace/executeCommand", command(name, args.clone()));
         assert_eq!(r.error.expect("an error").code, -32803, "{name}");
         let shown = seen.iter().any(|m| {
             matches!(m, Message::Notification(n)
@@ -1574,8 +1560,8 @@ fn graph_commands_on_a_lazy_root_fail_and_show_a_message() {
     }
     gate.release();
     c.ready(&uri);
-    for name in names {
-        let r = ok(c.request("workspace/executeCommand", command(name, json!([uri]))));
+    for (name, args) in commands {
+        let r = run(&mut c, name, args);
         assert!(r.is_array(), "{name}: {r}");
     }
     c.shutdown().unwrap();
@@ -1698,17 +1684,12 @@ fn did_save_refreshes_from_disk_and_republishes() {
     assert_eq!(d[0]["code"], "broken-anchor");
     // Another program adds the heading to b.md; the save of a.md picks it up.
     v.write("b.md", "# Note B\n\n## Part\n");
-    c.notify(
-        "textDocument/didSave",
-        json!({ "textDocument": { "uri": uri } }),
-    );
+    c.notify("textDocument/didSave", doc(&uri));
     assert_eq!(c.diagnostics(&uri), Vec::<Value>::new());
     // The DB lives in the cache dir, never in the vault.
     assert!(cache.path().join("roots.v1.db").exists());
     assert!(!v.dir.join("roots.v1.db").exists());
-    let _ = c.request("shutdown", Value::Null);
-    c.notify("exit", Value::Null);
-    c.server.take().unwrap().join().unwrap().unwrap();
+    c.shutdown().unwrap();
 }
 
 #[test]
@@ -1828,10 +1809,7 @@ fn folding_ranges_for_sections_and_frontmatter() {
     v.write("f.md", text);
     let mut c = session(&v, UTF8, &["f.md"]);
     let uri = v.uri("f.md");
-    let r = ok(c.request(
-        "textDocument/foldingRange",
-        json!({ "textDocument": { "uri": uri } }),
-    ));
+    let r = ok(c.request("textDocument/foldingRange", doc(&uri)));
     // Lines: 0-3 frontmatter, 4 # F, 8 ## A, 11 ### A1, 13 ## B (one
     // line: no range), 14 # G to the end (line 16).
     let region = Some("region".to_owned());
@@ -1849,10 +1827,7 @@ fn folding_ranges_for_sections_and_frontmatter() {
 }
 
 fn lenses(c: &mut Client, uri: &str) -> Vec<(u64, String, String, Value)> {
-    let r = ok(c.request(
-        "textDocument/codeLens",
-        json!({ "textDocument": { "uri": uri } }),
-    ));
+    let r = ok(c.request("textDocument/codeLens", doc(uri)));
     r.as_array()
         .unwrap()
         .iter()
@@ -1898,15 +1873,9 @@ fn code_lenses_count_backlinks_and_anchor_links() {
             ),
         ]
     );
-    let r = ok(c.request(
-        "workspace/executeCommand",
-        command("mdroots.anchorLinks", json!([uri, "part"])),
-    ));
+    let r = run(&mut c, "mdroots.anchorLinks", json!([uri, "part"]));
     assert_eq!(spots(&r), [spot("c.md", 0, 4)]);
-    let r = ok(c.request(
-        "workspace/executeCommand",
-        command("mdroots.anchorLinks", json!([uri, "quiet"])),
-    ));
+    let r = run(&mut c, "mdroots.anchorLinks", json!([uri, "quiet"]));
     assert_eq!(r, json!([]));
     c.shutdown().unwrap();
 }
@@ -2337,18 +2306,13 @@ fn requests_during_a_slow_open_answer_from_the_single_file() {
     assert_eq!(spots(&r), [spot("p.md", 0, 0)]);
     let r = ok(c.request("textDocument/definition", at(&uri, 2, 33)));
     assert_eq!(spots(&r), [spot("b.md", 0, 0)]);
-    let r = ok(c.request(
-        "textDocument/documentSymbol",
-        json!({ "textDocument": { "uri": uri } }),
-    ));
+    let r = ok(c.request("textDocument/documentSymbol", doc(&uri)));
     assert_eq!(r[0]["name"], "P");
-    let r = ok(c.request(
-        "workspace/executeCommand",
-        command(
-            "mdroots.backlinks",
-            json!([uri, { "line": 0, "character": 0 }]),
-        ),
-    ));
+    let r = run(
+        &mut c,
+        "mdroots.backlinks",
+        json!([uri, { "line": 0, "character": 0 }]),
+    );
     assert_eq!(r, json!([]));
     // Only open workspaces are searched: none yet.
     let r = ok(c.request("workspace/symbol", json!({ "query": "note" })));
@@ -2365,18 +2329,12 @@ fn requests_during_a_slow_open_answer_from_the_single_file() {
     );
     let top = json!({ "line": 0, "character": 0 });
     let backlinks = json!([a, top]);
-    let r = ok(c.request(
-        "workspace/executeCommand",
-        command("mdroots.backlinks", backlinks.clone()),
-    ));
+    let r = run(&mut c, "mdroots.backlinks", backlinks.clone());
     assert_eq!(r, json!([]));
     gate.release();
     c.ready(&uri);
     // The root is open: the whole root answers.
-    let r = ok(c.request(
-        "workspace/executeCommand",
-        command("mdroots.backlinks", backlinks),
-    ));
+    let r = run(&mut c, "mdroots.backlinks", backlinks);
     assert_eq!(spots(&r), [spot("b.md", 2, 8), spot("tagged.md", 5, 9)]);
     let r = ok(c.request("workspace/symbol", json!({ "query": "note b" })));
     assert_eq!(r[0]["name"], "Note B");
@@ -2500,20 +2458,14 @@ fn a_document_closed_during_the_open_gets_nothing_after_it() {
     let uri = v.uri("broken.md");
     c.open(&uri, &v.read("broken.md"));
     assert_eq!(c.diagnostics(&uri).len(), 1);
-    c.notify(
-        "textDocument/didClose",
-        json!({ "textDocument": { "uri": uri } }),
-    );
+    c.notify("textDocument/didClose", doc(&uri));
     assert_eq!(c.diagnostics(&uri), Vec::<Value>::new());
     gate.release();
     // The root opens and stays cached: reopening serves it at once, with
     // one publish (no second, post-open one).
     let other = v.uri("a.md");
     loop {
-        let r = ok(c.request(
-            "workspace/executeCommand",
-            command("mdroots.info", json!([other])),
-        ));
+        let r = run(&mut c, "mdroots.info", json!([other]));
         if r.as_str().is_some_and(|t| t.contains("mode: marker")) {
             break;
         }
@@ -2566,10 +2518,7 @@ fn document_links_carry_ranges_and_target_uris() {
         let uri = v.uri("links.md");
         c.open(&uri, text);
         c.ready(&uri);
-        let r = ok(c.request(
-            "textDocument/documentLink",
-            json!({ "textDocument": { "uri": uri } }),
-        ));
+        let r = ok(c.request("textDocument/documentLink", doc(&uri)));
         assert_eq!(
             doc_links(&r),
             [
@@ -2594,10 +2543,7 @@ fn document_links_are_advertised_and_null_for_unknown_files() {
         r["capabilities"]["documentLinkProvider"],
         json!({ "resolveProvider": false })
     );
-    let r = ok(c.request(
-        "textDocument/documentLink",
-        json!({ "textDocument": { "uri": "untitled:Untitled-1" } }),
-    ));
+    let r = ok(c.request("textDocument/documentLink", doc("untitled:Untitled-1")));
     assert_eq!(r, Value::Null);
     c.shutdown().unwrap();
 }
@@ -2641,10 +2587,7 @@ fn query_ands_tags_and_answers_each_note_at_line_0_with_its_title() {
     let r = found(&mut c, &uri, json!({ "tag": ["x", "y"] }));
     assert_eq!(r, [("c.md".to_owned(), Some("Gamma".to_owned()))]);
     // Without arguments every note, title A-Z.
-    let all = ok(c.request(
-        "workspace/executeCommand",
-        command("mdroots.query", json!([uri])),
-    ));
+    let all = run(&mut c, "mdroots.query", json!([uri]));
     assert_eq!(all.as_array().unwrap().len(), 9, "{all}");
     c.shutdown().unwrap();
 }
@@ -2785,31 +2728,6 @@ fn query_date_fields_intersect_in_either_key_order() {
         json!({ "modifiedAfter": "2020-01-01", "modified": "today", "tag": ["y"] }),
     );
     assert_eq!(names(&r), ["c.md"]);
-    c.shutdown().unwrap();
-}
-
-/// A graph filter on a lazy root fails like the graph commands.
-#[test]
-fn query_graph_filter_on_a_lazy_root_fails() {
-    let v = Vault::corpus("zk-min");
-    v.write("p.md", PENDING);
-    let (gate, cache) = (Gate::new(), tempfile::tempdir().unwrap());
-    let mut c = gated_session(&gate, cache.path(), serde_json::from_str(UTF8).unwrap());
-    let uri = v.uri("p.md");
-    c.open(&uri, PENDING);
-    assert_eq!(c.diagnostics(&uri).len(), 1);
-    let r = c.request(
-        "workspace/executeCommand",
-        command("mdroots.query", json!([uri, { "orphan": true }])),
-    );
-    assert_eq!(r.error.expect("an error").code, -32803);
-    gate.release();
-    c.ready(&uri);
-    let r = ok(c.request(
-        "workspace/executeCommand",
-        command("mdroots.query", json!([uri, { "orphan": true }])),
-    ));
-    assert!(r.is_array(), "{r}");
     c.shutdown().unwrap();
 }
 
@@ -3006,21 +2924,16 @@ fn code_lenses_dedupe_title_by_line_but_not_anchors_and_skip_self() {
             ),
         ]
     );
-    let r = ok(c.request(
-        "workspace/executeCommand",
-        command(
-            "mdroots.backlinks",
-            json!([uri, { "line": 0, "character": 0 }]),
-        ),
-    ));
+    let r = run(
+        &mut c,
+        "mdroots.backlinks",
+        json!([uri, { "line": 0, "character": 0 }]),
+    );
     assert_eq!(
         spots(&r),
         [spot("other.md", 2, 11), spot("other.md", 3, 11)]
     );
-    let r = ok(c.request(
-        "workspace/executeCommand",
-        command("mdroots.anchorLinks", json!([uri, "sec"])),
-    ));
+    let r = run(&mut c, "mdroots.anchorLinks", json!([uri, "sec"]));
     assert_eq!(
         spots(&r),
         [spot("other.md", 2, 11), spot("other.md", 2, 27)]

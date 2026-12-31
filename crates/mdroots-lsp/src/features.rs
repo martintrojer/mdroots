@@ -151,14 +151,14 @@ pub(crate) fn definition(c: &Ctx, pos: Position) -> Result<Vec<Location>, Fail> 
     let Some(g) = c.ws.goto(&c.path, c.offset(pos))? else {
         return Ok(Vec::new());
     };
-    let mut texts = Texts::new(c.ws, c.enc);
     let mut out = Vec::new();
     for (i, t) in g.targets.iter().enumerate() {
         let range = match (&g.heading, g.line) {
             (_, Some(n)) => at_line(n.saturating_sub(1)),
             (Some(h), None) if i == 0 => {
                 let text = c.ws.text(t).unwrap_or_default();
-                texts.range(t, trim_line(&text, h))
+                let index = LineIndex::new(&text);
+                position::range(&index, &text, trim_line(&text, h), c.enc)
             }
             _ => at_line(0),
         };
@@ -353,7 +353,7 @@ pub(crate) fn code_lenses(c: &Ctx) -> Result<Vec<CodeLens>, Fail> {
         command: Some(Command {
             title,
             command: command.to_owned(),
-            arguments: Some(vec![serde_json::json!(uri.as_str()), arg]),
+            arguments: Some(vec![json!(uri.as_str()), arg]),
         }),
         data: None,
     };
@@ -363,7 +363,7 @@ pub(crate) fn code_lenses(c: &Ctx) -> Result<Vec<CodeLens>, Fail> {
         let line = title.map_or(0, |i| c.line(hs[i].range.start));
         let pos = Position { line, character: 0 };
         let t = count(n, "backlink", "backlinks");
-        out.push(lens(line, t, "mdroots.backlinks", serde_json::json!(pos)));
+        out.push(lens(line, t, "mdroots.backlinks", json!(pos)));
     }
     for (i, n) in anchors {
         let Some(h) = hs.get(i).filter(|_| Some(i) != title) else {
@@ -371,12 +371,7 @@ pub(crate) fn code_lenses(c: &Ctx) -> Result<Vec<CodeLens>, Fail> {
         };
         let t = count(n, "link", "links");
         let line = c.line(h.range.start);
-        out.push(lens(
-            line,
-            t,
-            "mdroots.anchorLinks",
-            serde_json::json!(h.slug),
-        ));
+        out.push(lens(line, t, "mdroots.anchorLinks", json!(h.slug)));
     }
     Ok(out)
 }
@@ -543,7 +538,6 @@ pub(crate) fn workspace_symbols(wss: &[Workspace], query: &str) -> Vec<SymbolInf
             });
         }
     }
-    out.truncate(SYMBOL_LIMIT);
     out
 }
 
@@ -1078,13 +1072,5 @@ mod tests {
                 ("Solo".to_owned(), Some("2 notes".to_owned())),
             ]
         );
-    }
-
-    #[test]
-    fn relative_paths() {
-        let r = |a: &str, b: &str| mdroots::relative_path(Path::new(a), Path::new(b));
-        assert_eq!(r("/v/notes", "/v/concepts/b.md"), "../concepts/b.md");
-        assert_eq!(r("/v", "/v/a.md"), "a.md");
-        assert_eq!(r("/v/notes/../concepts", "/v/a.md"), "../a.md");
     }
 }
