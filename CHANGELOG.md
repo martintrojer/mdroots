@@ -4,12 +4,29 @@ All crates share one version. `mdroots` (the library) and `mdroots-cli` (the
 `mdroots` binary) are the public crates; the `mdroots-*` crates they depend
 on are internal and pinned to the exact version.
 
-## Unreleased
+## 0.4.4
 
-- **Processes starting at once on an empty cache** no longer fail with
-  `database is locked`, or silently run with an in-memory index. Switching a
-  new SQLite file to WAL skips `busy_timeout`, so opening the registry and a
-  root's DB now retries it.
+- **Bug fixes & reliability** (PRs #18–#24):
+  - **SQLite WAL cold-herd race (#24):** processes starting at once on an
+    empty cache no longer fail with `database is locked` or silently fall
+    back to an in-memory index. Switching a new SQLite file to WAL skips
+    `busy_timeout`, so opening the registry and a root's DB now retries
+    until the busy timeout expires.
+  - **CLI & packaging (#20):** `--help` / `-h` after `--` is now treated
+    as a query instead of usage; silent write failures only suppress
+    `BrokenPipe` (full-disk stdout writes report an error); fixed Arch repo
+    page title in packaging script.
+  - **Syntax & frontmatter (#23):** fixed JSON `\b`/`\f` string escapes,
+    TOML dotted keys, and multiline headers.
+  - **Core & resolution (#18):** fixed `..` path canonicalization,
+    `c#.md` code mentions, and MkDocs HTML comment handling.
+  - **Root discovery & SQLite index (#21):** fixed concurrent cache-dir
+    write-probe races, GC duplicate entries, loose-root rate overrides,
+    conflict duplicates, and `.mdrootsignore` parity.
+  - **Facade & LSP (#19, #22):** fixed broken-link diagnostic severity
+    mismatch, loose-root `link_dirs` persistence across peer workspaces,
+    duplicate flow-map fixes, and `mdroots.query` missing paths through
+    symlinks.
 
 ## 0.4.3
 
