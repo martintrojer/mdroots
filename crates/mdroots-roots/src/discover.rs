@@ -548,7 +548,7 @@ impl Ctx<'_> {
         let class = mount
             .as_ref()
             .map(|m| classify(m, self.dir, self.home.as_deref()));
-        let Some(vroot) = c.root.clone() else {
+        let Some(vroot) = c.virtual_root.clone() else {
             let mut o = Out::new(
                 None,
                 RootMode::Lazy,

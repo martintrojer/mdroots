@@ -78,6 +78,8 @@ pub struct Climb {
     /// The start directory is on a local mount whose parent mount is
     /// virtual or remote, or has `.eden`.
     pub inside_virtual_mount: bool,
+    /// `readlink(<start>/.eden/root)` when the start is virtual.
+    pub virtual_root: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -272,6 +274,7 @@ pub fn climb(probe: &dyn Probe, start_dir: &Path, workspace_folders: &[PathBuf])
         stop: StopReason::FsRoot,
         ignore_here: false,
         inside_virtual_mount: false,
+        virtual_root: None,
     };
 
     let mount = probe.mount(start_dir).ok();
@@ -286,7 +289,8 @@ pub fn climb(probe: &dyn Probe, start_dir: &Path, workspace_folders: &[PathBuf])
                 name: ".eden".into(),
                 class: MarkerClass::Monorepo,
             });
-            out.root = Some(target);
+            out.root = Some(target.clone());
+            out.virtual_root = Some(target);
             out.huge = true;
         }
         return out;

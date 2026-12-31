@@ -352,6 +352,7 @@ fn virtual_start_with_eden_root() {
     let c = run(&p, "/home/alice/mono/a/b", &[]);
     assert_eq!(c.stop, StopReason::Virtual);
     assert_eq!(c.root, Some("/home/alice/mono".into()));
+    assert_eq!(c.virtual_root, Some("/home/alice/mono".into()));
     assert_eq!(
         c.marker,
         marker("/home/alice/mono", ".eden", MarkerClass::Monorepo)

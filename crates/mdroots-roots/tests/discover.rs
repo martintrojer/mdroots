@@ -32,14 +32,20 @@ fn opts() -> DiscoverOptions {
 
 /// A git index (version 2) listing `paths`, with the given extensions.
 fn index(paths: &[String], exts: &[&[u8; 4]]) -> Vec<u8> {
+    let entries: Vec<(&str, u16)> = paths.iter().map(|p| (p.as_str(), 0)).collect();
+    staged_index(&entries, exts)
+}
+
+/// [`index`] with a merge stage (0, or 1 to 3 when unmerged) per path.
+fn staged_index(entries: &[(&str, u16)], exts: &[&[u8; 4]]) -> Vec<u8> {
     let mut b = b"DIRC".to_vec();
     b.extend(2u32.to_be_bytes());
-    b.extend((paths.len() as u32).to_be_bytes());
-    for path in paths {
+    b.extend((entries.len() as u32).to_be_bytes());
+    for (path, stage) in entries {
         let start = b.len();
         let mut fixed = [0u8; 62];
         fixed[24..28].copy_from_slice(&0o100644u32.to_be_bytes());
-        let flags = path.len().min(0xfff) as u16;
+        let flags = (stage << 12) | path.len().min(0xfff) as u16;
         fixed[60..62].copy_from_slice(&flags.to_be_bytes());
         b.extend(fixed);
         b.extend(path.as_bytes());
@@ -1634,32 +1640,39 @@ fn list_root_rejects_truncated_and_split_indexes() {
 #[test]
 fn rate_override_applies_to_the_loose_root_walks() {
     // 51 listings at 5.5 ms stay inside the 300 ms loose budget but are over
-    // the default 5 ms/dir; the caller allows 10.
-    let mut f = FakeProbe::new().home("/h");
-    for i in 0..50 {
-        f = f.file(format!("/h/n/d{i:02}/a.md"), "");
+    // the default 5 ms/dir; the caller allows 10. Without a link the start is
+    // `/h/n/d00` and the parent walk lists those dirs; a link into a sibling
+    // raises the start to `/h/n`, so the initial walk lists them.
+    for link_dirs in [vec![], vec![p("/h/n/d01")]] {
+        let mut f = FakeProbe::new().home("/h");
+        for i in 0..50 {
+            f = f.file(format!("/h/n/d{i:02}/a.md"), "");
+        }
+        let probe = Counting::new(f.read_dir_cost("/h/n", Duration::from_micros(5500)));
+        let o = DiscoverOptions {
+            rate_ms_per_dir: Some(10.0),
+            link_dirs: link_dirs.clone(),
+            ..opts()
+        };
+        let d = discover(
+            &probe,
+            &mut MemRegistry::default(),
+            &NoEnumerator,
+            &p("/h/n/d00/a.md"),
+            &o,
+            &Cancel::new(),
+        );
+        assert_eq!(d.mode, RootMode::Loose, "{link_dirs:?}: {}", d.reason);
+        assert_eq!(d.root, Some(p("/h/n")), "{link_dirs:?}: {}", d.reason);
+        assert_eq!(d.md.len(), 50, "{link_dirs:?}");
     }
-    let probe = Counting::new(f.read_dir_cost("/h/n", Duration::from_micros(5500)));
-    let o = DiscoverOptions {
-        rate_ms_per_dir: Some(10.0),
-        ..opts()
-    };
-    let d = discover(
-        &probe,
-        &mut MemRegistry::default(),
-        &NoEnumerator,
-        &p("/h/n/d00/a.md"),
-        &o,
-        &Cancel::new(),
-    );
-    assert_eq!(d.mode, RootMode::Loose, "{}", d.reason);
-    assert_eq!(d.md.len(), 50);
 }
 
 #[test]
 fn unmerged_index_paths_are_listed_once() {
-    // A merge conflict leaves one index entry per stage with the same path.
-    let bytes = index(&strs(&["c.md", "c.md", "c.md", "d.md"]), &[]);
+    // A merge conflict leaves one index entry per stage (1 base, 2 ours,
+    // 3 theirs) with the same path.
+    let bytes = staged_index(&[("c.md", 1), ("c.md", 2), ("c.md", 3), ("d.md", 0)], &[]);
     let probe = Counting::new(
         FakeProbe::new()
             .home("/h")

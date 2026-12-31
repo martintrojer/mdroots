@@ -126,8 +126,9 @@ impl Default for WalkOptions {
     }
 }
 
-/// Gitignore-syntax ignore files, in add order (later wins).
-const IGNORE_FILES: &[&str] = &[".gitignore", ".ignore", IGNORE_FILE];
+/// Gitignore-syntax ignore files, in add order (later wins). The rules of
+/// [`IGNORE_FILE`] are added after these.
+const IGNORE_FILES: &[&str] = &[".gitignore", ".ignore"];
 const RATE_DIRS: usize = 50;
 /// Fewer timed listings than this are noise (one slow `readdir` on a
 /// loaded machine): never rate-abort on them.
@@ -166,13 +167,26 @@ fn read_ignore(probe: &dyn Probe, p: &Path) -> Option<String> {
         .map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-/// Whether `dir/.mdrootsignore` is an empty (or blank) file, or one that
-/// cannot be read (I/O error, over the cap), as in the climb: never index
-/// here.
-fn ignored_entirely(probe: &dyn Probe, dir: &Path) -> bool {
+/// What `dir/.mdrootsignore` says about `dir`.
+enum OwnIgnore {
+    /// Empty (or blank), or it cannot be read (I/O error, over the cap), as
+    /// in the climb: never index here.
+    Everything,
+    /// Its text, if the file exists.
+    Rules(Option<String>),
+}
+
+/// Read `dir/.mdrootsignore`. This is the walk's only read of the file, so no
+/// later failure can drop its rules.
+fn own_ignore(probe: &dyn Probe, dir: &Path) -> OwnIgnore {
     let p = dir.join(IGNORE_FILE);
-    probe.lstat(&p).is_ok_and(|s| s.is_file)
-        && read_ignore(probe, &p).is_none_or(|t| t.trim().is_empty())
+    if !probe.lstat(&p).is_ok_and(|s| s.is_file) {
+        return OwnIgnore::Rules(None);
+    }
+    match read_ignore(probe, &p) {
+        Some(t) if !t.trim().is_empty() => OwnIgnore::Rules(Some(t)),
+        _ => OwnIgnore::Everything,
+    }
 }
 
 /// Pattern-kind prefixes Mercurial accepts on an `.hgignore` line; a line
@@ -297,6 +311,8 @@ struct Item {
     depth: usize,
     /// Matchers of the ancestors, nearest last.
     matchers: Vec<Rc<Gitignore>>,
+    /// The text of this directory's `.mdrootsignore`.
+    mdrootsignore: Option<String>,
 }
 
 struct Walker<'a> {
@@ -351,17 +367,18 @@ impl Walker<'_> {
         if !st.is_dir {
             return Ok(());
         }
-        let ignored = ignored_entirely(self.probe, self.root);
+        let own = own_ignore(self.probe, self.root);
         self.checkpoint()?;
-        if ignored {
+        let OwnIgnore::Rules(mdrootsignore) = own else {
             return Ok(());
-        }
+        };
         self.root_dev = st.dev;
         let mut queue = std::collections::VecDeque::from([Item {
             abs: self.root.to_path_buf(),
             rel: Some(String::new()),
             depth: 0,
             matchers: Vec::new(),
+            mdrootsignore,
         }]);
         while let Some(item) = queue.pop_front() {
             self.checkpoint()?;
@@ -389,7 +406,12 @@ impl Walker<'_> {
         self.out.stats.max_depth = self.out.stats.max_depth.max(item.depth);
 
         let mut matchers = item.matchers;
-        let gi = self.matcher(&item.abs, item.depth == 0, &listing);
+        let gi = self.matcher(
+            &item.abs,
+            item.depth == 0,
+            &listing,
+            item.mdrootsignore.as_deref(),
+        );
         self.checkpoint()?;
         if let Some(gi) = gi {
             matchers.push(Rc::new(gi));
@@ -419,10 +441,14 @@ impl Walker<'_> {
                 self.file(&lossy, st, rel)?;
             } else if st.is_dir {
                 // An empty .mdrootsignore wins over any marker: never index here.
-                if st.dataless || ignored_entirely(self.probe, &abs) {
-                    self.checkpoint()?;
+                if st.dataless {
                     continue;
                 }
+                let own = own_ignore(self.probe, &abs);
+                let OwnIgnore::Rules(mdrootsignore) = own else {
+                    self.checkpoint()?;
+                    continue;
+                };
                 if self.nested_root(&abs)? {
                     continue;
                 }
@@ -434,6 +460,7 @@ impl Walker<'_> {
                     rel,
                     depth: item.depth + 1,
                     matchers: matchers.clone(),
+                    mdrootsignore,
                 });
             }
         }
@@ -492,12 +519,14 @@ impl Walker<'_> {
         Ok(nested)
     }
 
-    /// The matcher for the ignore files in `dir`'s listing, if any.
+    /// The matcher for the ignore files in `dir`'s listing plus the already
+    /// read `.mdrootsignore` text, if any.
     fn matcher(
         &self,
         dir: &Path,
         is_root: bool,
         listing: &[(OsString, FsStat)],
+        mdrootsignore: Option<&str>,
     ) -> Option<Gitignore> {
         let present = |n: &str| listing.iter().any(|(name, st)| name == n && st.is_file);
         let mut b = GitignoreBuilder::new(dir);
@@ -520,6 +549,12 @@ impl Walker<'_> {
             if let Some(t) = read_ignore(self.probe, &p) {
                 add(p, t.lines().map(str::to_owned).collect());
             }
+        }
+        if let Some(t) = mdrootsignore {
+            add(
+                dir.join(IGNORE_FILE),
+                t.lines().map(str::to_owned).collect(),
+            );
         }
         if !any {
             return None;
