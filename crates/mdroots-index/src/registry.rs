@@ -270,19 +270,21 @@ impl SqliteRegistry {
     /// Record the per-root DB file name of `root_id`; a missing row is left
     /// alone.
     pub fn set_db_file(&mut self, root_id: &str, name: &str) {
-        let res = (|| {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "UPDATE roots SET db_file = ?2 WHERE root_id = ?1",
-                params![root_id, name],
-            )?;
-            tx.commit()
-        })();
         // Errors are ignored: the registry is a cache and the next
         // discovery re-decides.
-        let _ = res;
+        let _ = self.write(
+            "UPDATE roots SET db_file = ?2 WHERE root_id = ?1",
+            params![root_id, name],
+        );
+    }
+
+    /// One statement in its own `BEGIN IMMEDIATE` transaction.
+    fn write(&mut self, sql: &str, params: impl rusqlite::Params) -> rusqlite::Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(sql, params)?;
+        tx.commit()
     }
 
     /// The per-root DB file name recorded for `root_id`.
@@ -334,14 +336,10 @@ impl SqliteRegistry {
             if now_ms.saturating_sub(seen as u64) < TOUCH_EVERY_MS {
                 return Ok(());
             }
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
+            self.write(
                 "UPDATE roots SET last_seen_ms = ?2 WHERE root_id = ?1",
                 params![root_id, now_ms as i64],
-            )?;
-            tx.commit()
+            )
         })();
         // Errors are ignored: a missed stamp only makes GC see the root as
         // older than it is, and the next open stamps it again.
@@ -350,15 +348,8 @@ impl SqliteRegistry {
 
     /// Delete the row of `root_id`; a missing row is fine.
     pub fn remove(&mut self, root_id: &str) {
-        let res = (|| {
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute("DELETE FROM roots WHERE root_id = ?1", [root_id])?;
-            tx.commit()
-        })();
         // Errors are ignored, as for every registry write.
-        let _ = res;
+        let _ = self.write("DELETE FROM roots WHERE root_id = ?1", [root_id]);
     }
 
     /// Whether GC is due: `meta.gc_at` is unset, unreadable, or at least

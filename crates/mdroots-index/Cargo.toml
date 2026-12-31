@@ -21,8 +21,6 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
-rusqlite = { version = "0.32", features = ["bundled"] }
-rustix = { version = "1", features = ["process"] }
 tempfile = "3"
 
 [lints]

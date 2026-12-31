@@ -3,6 +3,9 @@
 //! [Bazel](https://bazel.build), [Mercurial](https://www.mercurial-scm.org).
 //! All trees are in-memory (FakeProbe).
 
+mod common;
+
+use common::{p, strs};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,14 +29,6 @@ fn run(fake: FakeProbe, opts: &WalkOptions) -> (WalkOutcome, Counting<FakeProbe>
 
 fn run_default(fake: FakeProbe) -> (WalkOutcome, Counting<FakeProbe>) {
     run(fake, &WalkOptions::default())
-}
-
-fn p(s: &str) -> PathBuf {
-    PathBuf::from(s)
-}
-
-fn strs(v: &[&str]) -> Vec<String> {
-    v.iter().map(|s| (*s).to_owned()).collect()
 }
 
 /// `n` directories `/n/d<i>`, each holding one note.
@@ -542,9 +537,10 @@ fn pruned_dir_matches_the_prune_list() {
 fn one_slow_listing_never_rate_aborts() {
     // A single listing slower than the whole rate window (a loaded machine)
     // is not evidence of a slow filesystem.
-    let slow = wide(2).read_dir_cost(ROOT, Duration::from_millis(150));
+    // Enough dirs to reach the rate check; only the wall budget stops it.
+    let slow = wide(60).read_dir_cost(ROOT, Duration::from_millis(150));
     let (out, _) = run_default(slow);
-    assert_eq!(out.abort, None);
+    assert_eq!(out.abort, Some(Abort::Wall));
 }
 
 #[test]
@@ -577,4 +573,18 @@ fn non_utf8_dir_is_descended() {
     // stays out of the (String) note list rather than being listed lossily.
     assert_eq!(out.stats.files, 2);
     assert_eq!(out.md, strs(&["a.md"]));
+}
+
+#[test]
+fn over_cap_mdrootsignore_prunes_its_dir() {
+    // The climb treats an ignore file it cannot read as ignoring everything;
+    // a walk from a parent must not index what the climb refuses.
+    let big = "x\n".repeat(200_000);
+    let fake = FakeProbe::new()
+        .file("/n/a.md", "")
+        .file("/n/secret/.mdrootsignore", big)
+        .file("/n/secret/s.md", "");
+    let (out, probe) = run_default(fake);
+    assert_eq!(out.md, strs(&["a.md"]));
+    assert_eq!(probe.read_dir_count(&p("/n/secret")), 0);
 }

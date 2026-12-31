@@ -6,7 +6,8 @@
 //! it, so tests and single-process tools can run without a lock directory.
 //!
 //! Every filesystem access goes through the [`Probe`]; `read_dir` happens
-//! only inside [`walk`] (directly or via [`find_loose_root`]), after the tree
+//! only inside [`walk`] (directly or via
+//! [`find_loose_root`](crate::loose::find_loose_root)), after the tree
 //! is known to be local and bounded.
 //!
 //! Tools named here: [git](https://git-scm.com), [EdenFS](https://github.com/facebook/sapling)
@@ -22,9 +23,10 @@ use mdroots_core::Cancel;
 use mdroots_core::walk::is_note;
 
 use crate::gitindex::{MAX_INDEX_BYTES, scan};
-use crate::loose::{abort_name, find_loose_root, is_denied, show};
+use crate::loose::{abort_name, find_loose_root_at_rate, is_denied, show};
 use crate::markers::{
     Climb, FoundMarker, MarkerClass, StopReason, climb, markers_at, mdrootsignore_matches,
+    non_local,
 };
 use crate::probe::{FsClass, Probe, classify};
 use crate::registry::{
@@ -127,11 +129,7 @@ impl Enumerator for SlFiles {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        };
+        let stdout = child.stdout.take()?;
         // Drain stdout on a thread so a full pipe never blocks the child.
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -221,10 +219,7 @@ impl Out {
 
     /// Record `m`; a workspace folder is recorded as [`EDITOR_MARKER`].
     fn marker(mut self, m: Option<&FoundMarker>) -> Out {
-        self.marker = m.map(|m| match m.class {
-            MarkerClass::Editor => EDITOR_MARKER.to_owned(),
-            _ => m.name.clone(),
-        });
+        self.marker = m.map(|m| m.name.clone());
         self
     }
 
@@ -310,15 +305,6 @@ pub fn explain(d: &Decision) -> String {
     d.reason.replace(['\n', '\r'], " ")
 }
 
-fn non_local(probe: &dyn Probe, dir: &Path, home: Option<&Path>) -> bool {
-    probe.mount(dir).is_ok_and(|m| {
-        matches!(
-            classify(&m, dir, home),
-            FsClass::Virtual(_) | FsClass::Remote(_)
-        )
-    })
-}
-
 /// Stage 1. `None` is a miss.
 fn stage1(cx: &mut Ctx<'_>) -> Option<Out> {
     let folders = &cx.opts.workspace_folders;
@@ -334,8 +320,7 @@ fn stage1(cx: &mut Ctx<'_>) -> Option<Out> {
     }
     // A `.mdrootsignore` from dir(file) up to and including the root,
     // matched like climb matches it, ejects the file on any filesystem.
-    let mut upward = cx.dir.ancestors();
-    for d in upward.by_ref() {
+    for d in cx.dir.ancestors() {
         if mdrootsignore_matches(cx.probe, d, cx.dir) {
             return Some(Out::single(format!(
                 "single-file: .mdrootsignore at {}",
@@ -428,8 +413,10 @@ fn git_index_path(probe: &dyn Probe, root: &Path) -> Option<PathBuf> {
 }
 
 /// The listed paths that exist as files (the index stat data is a
-/// snapshot).
-fn existing(probe: &dyn Probe, root: &Path, paths: Vec<String>) -> Vec<String> {
+/// snapshot), each once: an unmerged path has one index entry per stage,
+/// next to each other.
+fn existing(probe: &dyn Probe, root: &Path, mut paths: Vec<String>) -> Vec<String> {
+    paths.dedup();
     paths
         .into_iter()
         .filter(|p| probe.stat(&root.join(p)).is_ok_and(|s| s.is_file))
@@ -561,7 +548,7 @@ impl Ctx<'_> {
         let class = mount
             .as_ref()
             .map(|m| classify(m, self.dir, self.home.as_deref()));
-        let Some(vroot) = c.virtual_root.clone() else {
+        let Some(vroot) = c.root.clone() else {
             let mut o = Out::new(
                 None,
                 RootMode::Lazy,
@@ -839,7 +826,14 @@ impl Ctx<'_> {
     /// No marker: the loose-root search, then a walk of the accepted root
     /// for its md list.
     fn loose(&mut self) -> Out {
-        let lo = find_loose_root(self.probe, self.file, &self.opts.link_dirs, self.cancel);
+        let rate = walk_options(Budget::loose(), self.opts.rate_ms_per_dir).rate_ms_per_dir;
+        let lo = find_loose_root_at_rate(
+            self.probe,
+            self.file,
+            &self.opts.link_dirs,
+            rate,
+            self.cancel,
+        );
         let Some(root) = lo.root else {
             return Out::single(lo.reason);
         };
@@ -853,14 +847,6 @@ impl Ctx<'_> {
         o
     }
 
-    /// Register `out` (unless single-file or unregistrable) and return its
-    /// decision. A row at the same path is replaced keeping its `root_id`.
-    /// On an overlap with a [`removable`] row (marker gone, `st_dev` or
-    /// `fs_type` changed, an editor row for a folder not in this session, or
-    /// a markerless row inside a new marker root), that row is removed and
-    /// the insert retried. On an overlap with any other row, the nearest valid
-    /// registered root containing the file wins; with none, the decision is
-    /// returned unregistered.
     /// After the real marker root `rec` is registered, remove the
     /// markerless rows strictly inside it on the same device: a legacy
     /// workspace-folder row from 0.2.8, or a loose or lazy row that predates
@@ -891,6 +877,14 @@ impl Ctx<'_> {
         }
     }
 
+    /// Register `out` (unless single-file or unregistrable) and return its
+    /// decision. A row at the same path is replaced keeping its `root_id`.
+    /// On an overlap with a [`removable`] row (marker gone, `st_dev` or
+    /// `fs_type` changed, an editor row for a folder not in this session, or
+    /// a markerless row inside a new marker root), that row is removed and
+    /// the insert retried. On an overlap with any other row, the nearest valid
+    /// registered root containing the file wins; with none, the decision is
+    /// returned unregistered.
     fn finish(&mut self, out: Out) -> Decision {
         let mut d = out.d;
         let Some(root) = d.root.clone() else {

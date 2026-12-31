@@ -160,22 +160,6 @@ fn tmp_only(tmp: &Path, uid: u32) -> CacheEnv {
 }
 
 #[test]
-fn tmp_dir_symlink_to_other_dir_rejected_untouched() {
-    // A symlink planted at the shared candidate, pointing at a dir its
-    // owner keeps at 0755; the expected uid does not match.
-    let tmp = tempfile::tempdir().unwrap();
-    let t = tmp.path();
-    let e = tmp_only(t, rustix::process::getuid().as_raw().wrapping_add(1));
-    let victim = t.join("victim");
-    std::fs::create_dir(&victim).unwrap();
-    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::create_dir(t.join("vartmp")).unwrap();
-    std::os::unix::fs::symlink(&victim, t.join(format!("vartmp/mdroots-{}", e.uid))).unwrap();
-    assert_eq!(cache_dir(&StdProbe, &e), None);
-    assert_eq!(mode(&victim), 0o755, "symlink target chmodded");
-}
-
-#[test]
 fn tmp_dir_symlink_to_own_dir_rejected_untouched() {
     // Even with a matching owner, the shared candidate is never followed.
     let tmp = tempfile::tempdir().unwrap();
@@ -215,21 +199,10 @@ fn tmp_dir_file_at_candidate_rejected() {
 
 #[test]
 fn tmp_dir_existing_own_dir_reset_to_0700() {
-    let tmp = tempfile::tempdir().unwrap();
-    let t = tmp.path();
-    let e = tmp_only(t, rustix::process::getuid().as_raw());
-    let cand = t.join(format!("vartmp/mdroots-{}", e.uid));
-    std::fs::create_dir_all(&cand).unwrap();
-    std::fs::set_permissions(&cand, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(cache_dir(&StdProbe, &e).unwrap().path, cand);
-    assert_eq!(mode(&cand), 0o700);
-}
-
-#[test]
-fn tmp_dir_owned_unreadable_dir_reset_to_0700() {
-    // The owner may have stripped read (0300) or every bit (0000) from its
-    // own dir; it can still chmod it, so the candidate is kept.
-    for initial in [0o300, 0o000] {
+    // An owned dir is kept whatever its mode: it may be open to others
+    // (0755), or the owner may have stripped read (0300) or every bit
+    // (0000), and can still chmod it.
+    for initial in [0o755, 0o300, 0o000] {
         let tmp = tempfile::tempdir().unwrap();
         let t = tmp.path();
         let e = tmp_only(t, rustix::process::getuid().as_raw());
@@ -295,4 +268,23 @@ fn plain_dir_rejected_by_write_probe_keeps_mode() {
         c.reason
     );
     assert_eq!(mode(&xdg), 0o755, "rejected dir chmodded");
+}
+
+#[test]
+fn concurrent_write_probes_do_not_reject_a_good_dir() {
+    // Processes starting together probe the same candidate; none may lose a
+    // race for the probe file and fall back to another cache dir.
+    let tmp = tempfile::tempdir().unwrap();
+    let e = env(tmp.path());
+    let want = tmp.path().join("xdg/mdroots");
+    std::thread::scope(|s| {
+        for _ in 0..10 {
+            s.spawn(|| {
+                for _ in 0..200 {
+                    assert_eq!(cache_dir(&StdProbe, &e).unwrap().path, want);
+                }
+            });
+        }
+    });
+    assert!(!want.join(".mdroots-write-test").exists());
 }

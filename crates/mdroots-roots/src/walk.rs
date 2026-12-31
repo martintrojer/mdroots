@@ -25,7 +25,7 @@ use mdroots_core::Cancel;
 pub use mdroots_core::walk::pruned_dir;
 use mdroots_core::walk::{is_hidden_or_temp, is_note};
 
-use crate::markers::{MarkerClass, markers_at};
+use crate::markers::{IGNORE_CAP, IGNORE_FILE, markers_at};
 use crate::probe::{FsStat, MountInfo, Probe};
 
 /// Walk limits; exceeding one (a count going above it) aborts the walk.
@@ -126,10 +126,8 @@ impl Default for WalkOptions {
     }
 }
 
-const IGNORE_CAP: usize = 256 * 1024;
-const MDROOTSIGNORE: &str = ".mdrootsignore";
 /// Gitignore-syntax ignore files, in add order (later wins).
-const IGNORE_FILES: &[&str] = &[".gitignore", ".ignore", MDROOTSIGNORE];
+const IGNORE_FILES: &[&str] = &[".gitignore", ".ignore", IGNORE_FILE];
 const RATE_DIRS: usize = 50;
 /// Fewer timed listings than this are noise (one slow `readdir` on a
 /// loaded machine): never rate-abort on them.
@@ -168,11 +166,13 @@ fn read_ignore(probe: &dyn Probe, p: &Path) -> Option<String> {
         .map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-/// Whether `dir/.mdrootsignore` is an empty (or blank) file: never index here.
+/// Whether `dir/.mdrootsignore` is an empty (or blank) file, or one that
+/// cannot be read (I/O error, over the cap), as in the climb: never index
+/// here.
 fn ignored_entirely(probe: &dyn Probe, dir: &Path) -> bool {
-    let p = dir.join(MDROOTSIGNORE);
+    let p = dir.join(IGNORE_FILE);
     probe.lstat(&p).is_ok_and(|s| s.is_file)
-        && read_ignore(probe, &p).is_some_and(|t| t.trim().is_empty())
+        && read_ignore(probe, &p).is_none_or(|t| t.trim().is_empty())
 }
 
 /// Pattern-kind prefixes Mercurial accepts on an `.hgignore` line; a line
@@ -304,7 +304,6 @@ struct Walker<'a> {
     opts: &'a WalkOptions,
     root: &'a Path,
     root_dev: u64,
-    start: Duration,
     out: WalkOutcome,
     times: Vec<f64>,
     rate_checked: bool,
@@ -326,7 +325,6 @@ pub fn walk(probe: &dyn Probe, root: &Path, opts: &WalkOptions, cancel: &Cancel)
         opts,
         root,
         root_dev: 0,
-        start,
         out: WalkOutcome {
             md: Vec::new(),
             dataless: Vec::new(),
@@ -337,9 +335,7 @@ pub fn walk(probe: &dyn Probe, root: &Path, opts: &WalkOptions, cancel: &Cancel)
         times: Vec::new(),
         rate_checked: false,
     };
-    // No rate check at the end: a walk that finished before the 50-dir /
-    // 100 ms window, or a root with fewer than 50 dirs, is fast enough
-    // whatever its median; the wall budget bounds it.
+    // No rate check at the end: the wall budget bounds a walk that finished.
     let abort = w.run().err();
     w.finish(abort)
 }
@@ -487,16 +483,7 @@ impl Walker<'_> {
 
     /// Records `dir` as a nested root if it has a root marker.
     fn nested_root(&mut self, dir: &Path) -> Result<bool, Abort> {
-        let nested = markers_at(self.probe, dir).iter().any(|m| {
-            matches!(
-                m.class,
-                MarkerClass::Explicit
-                    | MarkerClass::NotesTool
-                    | MarkerClass::DocsTool
-                    | MarkerClass::Vcs
-                    | MarkerClass::Monorepo
-            )
-        });
+        let nested = !markers_at(self.probe, dir).is_empty();
         // An aborted probe may have hidden a marker; do not record then.
         self.checkpoint()?;
         if nested {
@@ -541,7 +528,7 @@ impl Walker<'_> {
     }
 
     fn elapsed(&self) -> Duration {
-        self.probe.now().saturating_sub(self.start)
+        self.probe.now().saturating_sub(self.probe.start)
     }
 
     /// Abort if a guarded probe call was refused, the walk is cancelled or
@@ -574,9 +561,6 @@ impl Walker<'_> {
     /// listings are never rate-aborted: a few slow listings on a loaded
     /// machine say nothing about the filesystem.
     fn rate_check(&mut self) -> Result<(), Abort> {
-        if self.rate_checked {
-            return Ok(());
-        }
         self.rate_checked = true;
         if self.times.len() < RATE_MIN_DIRS {
             return Ok(());

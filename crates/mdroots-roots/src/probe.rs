@@ -202,15 +202,9 @@ fn unescape_octal(s: &str) -> Vec<u8> {
     out
 }
 
-#[cfg(unix)]
 fn bytes_to_path(b: Vec<u8>) -> PathBuf {
     use std::os::unix::ffi::OsStringExt;
     PathBuf::from(std::ffi::OsString::from_vec(b))
-}
-
-#[cfg(not(unix))]
-fn bytes_to_path(b: Vec<u8>) -> PathBuf {
-    PathBuf::from(String::from_utf8_lossy(&b).into_owned())
 }
 
 /// The mount holding `path`: longest component-wise prefix; on a tie the
@@ -754,7 +748,6 @@ impl Probe for FakeProbe {
             let name = k.file_name().unwrap_or_default().to_owned();
             out.push((name, st.stat_at(k)?));
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 

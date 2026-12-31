@@ -19,6 +19,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::probe::{FsClass, Probe, classify};
+use crate::registry::EDITOR_MARKER;
 
 /// What kind of marker made a directory a root.
 ///
@@ -77,8 +78,6 @@ pub struct Climb {
     /// The start directory is on a local mount whose parent mount is
     /// virtual or remote, or has `.eden`.
     pub inside_virtual_mount: bool,
-    /// `readlink(<start>/.eden/root)` when the start is virtual.
-    pub virtual_root: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -124,10 +123,8 @@ const MARKERS: &[(&str, Want, MarkerClass)] = &[
     ("MODULE.bazel", Want::File, MarkerClass::Monorepo),
 ];
 
-const IGNORE_FILE: &str = ".mdrootsignore";
-const IGNORE_CAP: usize = 256 * 1024;
-/// `FoundMarker::name` for an editor workspace folder.
-const EDITOR_NAME: &str = "workspaceFolders";
+pub(crate) const IGNORE_FILE: &str = ".mdrootsignore";
+pub(crate) const IGNORE_CAP: usize = 256 * 1024;
 
 /// Priority within one directory, lower wins. Not the derived `Ord`.
 fn rank(c: MarkerClass) -> u8 {
@@ -212,16 +209,20 @@ pub(crate) fn mdrootsignore_matches(
     ignore_file(probe, ignore_dir, start_dir) == Some(true)
 }
 
+/// Whether the mount holding `dir` is virtual or remote.
+pub(crate) fn non_local(probe: &dyn Probe, dir: &Path, home: Option<&Path>) -> bool {
+    probe.mount(dir).is_ok_and(|m| {
+        matches!(
+            classify(&m, dir, home),
+            FsClass::Virtual(_) | FsClass::Remote(_)
+        )
+    })
+}
+
 /// Whether the mount holding `parent` is virtual or remote, or `parent` has
 /// `.eden`: a local mount below it is inside a virtual repo.
 fn parent_is_virtual(probe: &dyn Probe, parent: &Path, home: Option<&Path>) -> bool {
-    let non_local = probe.mount(parent).is_ok_and(|m| {
-        matches!(
-            classify(&m, parent, home),
-            FsClass::Virtual(_) | FsClass::Remote(_)
-        )
-    });
-    non_local || has(probe, &parent.join(".eden"), Want::Dir)
+    non_local(probe, parent, home) || has(probe, &parent.join(".eden"), Want::Dir)
 }
 
 /// Climb from `dir` (whose `st_dev` is `dev`) with one parent `stat` per
@@ -271,7 +272,6 @@ pub fn climb(probe: &dyn Probe, start_dir: &Path, workspace_folders: &[PathBuf])
         stop: StopReason::FsRoot,
         ignore_here: false,
         inside_virtual_mount: false,
-        virtual_root: None,
     };
 
     let mount = probe.mount(start_dir).ok();
@@ -286,8 +286,7 @@ pub fn climb(probe: &dyn Probe, start_dir: &Path, workspace_folders: &[PathBuf])
                 name: ".eden".into(),
                 class: MarkerClass::Monorepo,
             });
-            out.root = Some(target.clone());
-            out.virtual_root = Some(target);
+            out.root = Some(target);
             out.huge = true;
         }
         return out;
@@ -309,7 +308,7 @@ pub fn climb(probe: &dyn Probe, start_dir: &Path, workspace_folders: &[PathBuf])
         if workspace_folders.iter().any(|w| w == dir) {
             found.push(FoundMarker {
                 dir: dir.to_path_buf(),
-                name: EDITOR_NAME.into(),
+                name: EDITOR_MARKER.into(),
                 class: MarkerClass::Editor,
             });
             found.sort_by_key(|m| rank(m.class));

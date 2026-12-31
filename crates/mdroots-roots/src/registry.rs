@@ -1,6 +1,6 @@
 //! The root registry (docs/specs/roots.md §1 stage 1, §4, §5, §6).
 //!
-//! M2 ships the data model, the [`Registry`] trait, an in-memory
+//! This module holds the data model, the [`Registry`] trait, an in-memory
 //! [`MemRegistry`] and the global [`DiscoverLock`]. The [SQLite](https://sqlite.org)-backed
 //! registry (`roots.v<k>.db`, in mdroots-index) implements the same trait
 //! and shares [`check_overlap`].

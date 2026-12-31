@@ -6,6 +6,9 @@
 //! [EdenFS](https://github.com/facebook/sapling) (the virtual filesystem from
 //! the [Sapling](https://sapling-scm.com/) project).
 
+mod common;
+
+use common::{eden, files, local, p, strs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -17,10 +20,6 @@ use mdroots_roots::discover::{
 use mdroots_roots::probe::{Counting, FakeProbe, MountInfo, StdProbe};
 use mdroots_roots::registry::{MemRegistry, Registry, RootMode, RootRecord, VerdictSource};
 use mdroots_roots::walk::WalkStats;
-
-fn p(s: &str) -> PathBuf {
-    PathBuf::from(s)
-}
 
 const NOW: u64 = 1_000_000_000;
 
@@ -53,37 +52,6 @@ fn index(paths: &[String], exts: &[&[u8; 4]]) -> Vec<u8> {
     }
     b.extend([0u8; 20]);
     b
-}
-
-fn strs(v: &[&str]) -> Vec<String> {
-    v.iter().map(|s| (*s).to_owned()).collect()
-}
-
-/// `n` files under `dir`, the first `md` of them notes.
-fn files(mut f: FakeProbe, dir: &str, n: usize, md: usize) -> FakeProbe {
-    for i in 0..n {
-        let ext = if i < md { "md" } else { "txt" };
-        f = f.file(format!("{dir}/f{i:04}.{ext}"), "");
-    }
-    f
-}
-
-fn eden(dev: u64) -> MountInfo {
-    MountInfo {
-        fs_type: "edenfs:".into(),
-        from: "edenfs".into(),
-        local: false,
-        dev,
-    }
-}
-
-fn local(dev: u64) -> MountInfo {
-    MountInfo {
-        fs_type: "apfs".into(),
-        from: "/dev/disk".into(),
-        local: true,
-        dev,
-    }
 }
 
 /// An EdenFS checkout at `/eden/repo` with `.eden/root` in `dirs`.
@@ -880,37 +848,6 @@ fn new_workspace_folder_below_a_registered_root_is_a_miss() {
     assert_eq!(reg.all().len(), 2);
 }
 
-#[test]
-fn moved_root_is_rekeyed_without_a_walk() {
-    let mut reg = MemRegistry::new();
-    let f = FakeProbe::new()
-        .home("/h")
-        .dir("/h/notes/.zk")
-        .file("/h/notes/a.md", "");
-    run(
-        &Counting::new(f),
-        &mut reg,
-        &NoEnumerator,
-        "/h/notes/a.md",
-        &["/h/notes"],
-    );
-    let id = row(&reg, "/h/notes").unwrap().root_id;
-
-    let f = FakeProbe::new()
-        .home("/h")
-        .dir("/h/notes/.zk")
-        .file("/h/notes/a.md", "")
-        .rename("/h/notes", "/h/notes2");
-    let probe = Counting::new(f);
-    let d = run(&probe, &mut reg, &NoEnumerator, "/h/notes2/a.md", &[]);
-    assert_eq!(d.root, Some(p("/h/notes2")));
-    assert_eq!(probe.read_dir_total(), 0);
-    let all = reg.all();
-    assert_eq!(all.len(), 1);
-    assert_eq!(all[0].root_id, id);
-    assert_eq!(all[0].path, p("/h/notes2"));
-}
-
 // --- stage 4 rate flow ------------------------------------------------------
 
 fn slow_notes() -> FakeProbe {
@@ -1083,7 +1020,7 @@ fn overlap_without_containing_root_returns_the_new_decision_unregistered() {
     assert_eq!(reg.all().len(), 1);
 }
 
-// --- registry round 2: device check, stale editor rows, legacy rows ----------
+// --- registry: device check, stale editor rows, legacy rows ------------------
 
 fn nfs(dev: u64) -> MountInfo {
     MountInfo {
@@ -1358,15 +1295,7 @@ fn a_registered_marker_root_keeps_a_markerless_root_below_a_mount() {
         .home("/h")
         .file("/h/repo/.mdroots", "")
         .file("/h/repo/top.md", "")
-        .mount(
-            "/h/repo/mnt",
-            MountInfo {
-                fs_type: "apfs".into(),
-                from: "disk7".into(),
-                local: true,
-                dev: 7,
-            },
-        );
+        .mount("/h/repo/mnt", local(7));
     for i in 0..30 {
         probe = probe.file(format!("/h/repo/mnt/notes/n{i}.md"), "");
     }
@@ -1676,7 +1605,7 @@ fn list_root_drops_a_removed_md_file() {
 }
 
 #[test]
-fn review_tracked_only_over_index_cap_returns_none() {
+fn list_root_rejects_truncated_and_split_indexes() {
     // A partial listing would make the reconciler drop valid rows, so a
     // truncated or split index lists nothing in either git index mode.
     let mut paths: Vec<String> = (0..200_000).map(|i| format!("f{i:06}")).collect();
@@ -1700,4 +1629,61 @@ fn review_tracked_only_over_index_cap_returns_none() {
         }
     }
     assert_eq!(probe.read_dir_total(), 0);
+}
+
+#[test]
+fn rate_override_applies_to_the_loose_root_walks() {
+    // 51 listings at 5.5 ms stay inside the 300 ms loose budget but are over
+    // the default 5 ms/dir; the caller allows 10.
+    let mut f = FakeProbe::new().home("/h");
+    for i in 0..50 {
+        f = f.file(format!("/h/n/d{i:02}/a.md"), "");
+    }
+    let probe = Counting::new(f.read_dir_cost("/h/n", Duration::from_micros(5500)));
+    let o = DiscoverOptions {
+        rate_ms_per_dir: Some(10.0),
+        ..opts()
+    };
+    let d = discover(
+        &probe,
+        &mut MemRegistry::default(),
+        &NoEnumerator,
+        &p("/h/n/d00/a.md"),
+        &o,
+        &Cancel::new(),
+    );
+    assert_eq!(d.mode, RootMode::Loose, "{}", d.reason);
+    assert_eq!(d.md.len(), 50);
+}
+
+#[test]
+fn unmerged_index_paths_are_listed_once() {
+    // A merge conflict leaves one index entry per stage with the same path.
+    let bytes = index(&strs(&["c.md", "c.md", "c.md", "d.md"]), &[]);
+    let probe = Counting::new(
+        FakeProbe::new()
+            .home("/h")
+            .file("/h/.git/index", bytes)
+            .file("/h/c.md", "")
+            .file("/h/d.md", ""),
+    );
+    let d = discover(
+        &probe,
+        &mut MemRegistry::default(),
+        &NoEnumerator,
+        &p("/h/c.md"),
+        &opts(),
+        &Cancel::new(),
+    );
+    assert_eq!(d.mode, RootMode::TrackedOnly, "{}", d.reason);
+    assert_eq!(d.md, strs(&["c.md", "d.md"]));
+    assert!(d.reason.ends_with("2 tracked md"), "{}", d.reason);
+    let listed = list_root(
+        &probe,
+        &p("/h"),
+        RootMode::TrackedOnly,
+        &NoEnumerator,
+        &Cancel::new(),
+    );
+    assert_eq!(listed, Some(strs(&["c.md", "d.md"])));
 }

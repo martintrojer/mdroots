@@ -174,6 +174,18 @@ pub fn find_loose_root(
     link_dirs: &[PathBuf],
     cancel: &Cancel,
 ) -> LooseOutcome {
+    let rate = WalkOptions::default().rate_ms_per_dir;
+    find_loose_root_at_rate(probe, file, link_dirs, rate, cancel)
+}
+
+/// [`find_loose_root`] with the rate-check threshold in ms per `read_dir`.
+pub(crate) fn find_loose_root_at_rate(
+    probe: &dyn Probe,
+    file: &Path,
+    link_dirs: &[PathBuf],
+    rate_ms_per_dir: f64,
+    cancel: &Cancel,
+) -> LooseOutcome {
     let home = probe.home();
     let home = home.as_deref();
     let single = |why: &str| LooseOutcome {
@@ -207,6 +219,7 @@ pub fn find_loose_root(
         &start,
         &WalkOptions {
             budget: loose,
+            rate_ms_per_dir,
             ..Default::default()
         },
         cancel,
@@ -274,8 +287,8 @@ pub fn find_loose_root(
             &parent,
             &WalkOptions {
                 budget,
+                rate_ms_per_dir,
                 skip: vec![child.clone()],
-                ..Default::default()
             },
             cancel,
         );

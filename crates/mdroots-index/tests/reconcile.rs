@@ -282,23 +282,25 @@ fn thousand_files_commit_in_batches() {
     assert_eq!(f.db.rows().unwrap().len(), 1000);
 }
 
-/// MemFs that cancels on its `cancel_at`-th read and counts reads.
-struct CancelOnRead<'a> {
-    inner: &'a MemFs,
-    cancel: Cancel,
-    cancel_at: usize,
-    reads: AtomicUsize,
+type ReadHook<'a> = &'a (dyn Fn(&Path) -> io::Result<(Arc<[u8]>, Meta)> + Sync);
+
+/// `inner` with `read` replaced and, if set, every `stat` failing with
+/// `stat_err`.
+struct Hooked<'a> {
+    inner: &'a dyn FileSystem,
+    read: ReadHook<'a>,
+    stat_err: Option<io::ErrorKind>,
 }
 
-impl FileSystem for CancelOnRead<'_> {
+impl FileSystem for Hooked<'_> {
     fn read(&self, p: &Path) -> io::Result<(Arc<[u8]>, Meta)> {
-        if self.reads.fetch_add(1, Ordering::SeqCst) + 1 == self.cancel_at {
-            self.cancel.cancel();
-        }
-        self.inner.read(p)
+        (self.read)(p)
     }
     fn stat(&self, p: &Path) -> io::Result<Meta> {
-        self.inner.stat(p)
+        match self.stat_err {
+            Some(k) => Err(io::Error::from(k)),
+            None => self.inner.stat(p),
+        }
     }
     fn read_dir(&self, p: &Path) -> io::Result<Vec<(String, Meta)>> {
         self.inner.read_dir(p)
@@ -318,11 +320,18 @@ impl FileSystem for CancelOnRead<'_> {
 fn cancel_midway_keeps_only_committed_batches() {
     let (mut f, mem, names) = many(1000);
     let cancel = Cancel::new();
-    let fs = CancelOnRead {
+    let reads = AtomicUsize::new(0);
+    // Counts reads and cancels on the 450th.
+    let read = |p: &Path| {
+        if reads.fetch_add(1, Ordering::SeqCst) + 1 == 450 {
+            cancel.cancel();
+        }
+        mem.read(p)
+    };
+    let fs = Hooked {
         inner: &mem,
-        cancel: cancel.clone(),
-        cancel_at: 450,
-        reads: AtomicUsize::new(0),
+        read: &read,
+        stat_err: None,
     };
     let err = reconcile(
         Some(&mut f.db),
@@ -336,7 +345,7 @@ fn cancel_midway_keeps_only_committed_batches() {
     .err()
     .unwrap();
     assert_eq!(err.kind(), ErrorKind::Cancelled);
-    assert_eq!(fs.reads.load(Ordering::SeqCst), 450);
+    assert_eq!(reads.load(Ordering::SeqCst), 450);
     let committed: Vec<String> = f.db.rows().unwrap().into_iter().map(|r| r.path).collect();
     // Batches fire every 200 files (400 rows here), or after 50 ms on a slow
     // machine; the batch holding the 450th file is never applied. The rows
@@ -387,48 +396,22 @@ fn dataless_is_left_alone_unless_forced() {
     assert_eq!((paths(&c), s.read), (vec!["a.md", "cloud.md"], 2));
 }
 
-/// MemFs whose stat fails with `stat_err` and whose reads report a new
-/// ino each time (a file that keeps changing).
-struct Flaky {
-    inner: mdroots_core::MemFs,
-    stat_err: Option<io::ErrorKind>,
-    reads: AtomicUsize,
-}
-
-impl FileSystem for Flaky {
-    fn read(&self, p: &Path) -> io::Result<(Arc<[u8]>, Meta)> {
-        let n = self.reads.fetch_add(1, Ordering::SeqCst) as u64;
-        let (b, mut m) = self.inner.read(p)?;
-        m.ino = 1000 + n;
-        Ok((b, m))
-    }
-    fn stat(&self, p: &Path) -> io::Result<Meta> {
-        match self.stat_err {
-            Some(k) => Err(io::Error::from(k)),
-            None => self.inner.stat(p),
-        }
-    }
-    fn read_dir(&self, p: &Path) -> io::Result<Vec<(String, Meta)>> {
-        self.inner.read_dir(p)
-    }
-    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
-        self.inner.canonicalize(p)
-    }
-    fn case_sensitive(&self, dir: &Path) -> bool {
-        self.inner.case_sensitive(dir)
-    }
-    fn fs_kind(&self, dir: &Path) -> FsKind {
-        self.inner.fs_kind(dir)
-    }
-}
-
 #[test]
 fn changing_file_is_retried_three_times_then_kept() {
     let mut f = fixture(&[]);
-    let fs = Flaky {
-        inner: mdroots_core::MemFs::new().with_file("a.md", "A"),
+    let mem = MemFs::new().with_file("a.md", "A");
+    let reads = AtomicUsize::new(0);
+    // A file that keeps changing: a new ino on each read.
+    let read = |p: &Path| {
+        let n = reads.fetch_add(1, Ordering::SeqCst) as u64;
+        let (b, mut m) = mem.read(p)?;
+        m.ino = 1000 + n;
+        Ok((b, m))
+    };
+    let fs = Hooked {
+        inner: &mem,
+        read: &read,
         stat_err: None,
-        reads: AtomicUsize::new(0),
     };
     let listed = strings(&["a.md"]);
     let (c, s) = reconcile(
@@ -442,7 +425,7 @@ fn changing_file_is_retried_three_times_then_kept() {
     )
     .unwrap();
     assert_eq!((paths(&c), s.read), (vec!["a.md"], 1));
-    assert_eq!(fs.reads.load(Ordering::SeqCst), 4);
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
     assert_eq!(f.row("a.md").unwrap().ino, 1003);
 }
 
@@ -450,10 +433,12 @@ fn changing_file_is_retried_three_times_then_kept() {
 fn stat_error_other_than_not_found_keeps_the_row() {
     let mut f = abc();
     f.run(&ABC, &[]);
-    let fs = Flaky {
-        inner: mdroots_core::MemFs::new(),
+    let mem = MemFs::new();
+    let read = |p: &Path| mem.read(p);
+    let fs = Hooked {
+        inner: &mem,
+        read: &read,
         stat_err: Some(io::ErrorKind::PermissionDenied),
-        reads: AtomicUsize::new(0),
     };
     let rows = f.db.rows().unwrap();
     let listed = strings(&ABC);
@@ -472,30 +457,6 @@ fn stat_error_other_than_not_found_keeps_the_row() {
     assert_eq!(f.db.rows().unwrap(), rows);
 }
 
-/// StdFs whose `read` fails with PermissionDenied (stat still works).
-struct Unreadable;
-
-impl FileSystem for Unreadable {
-    fn read(&self, _: &Path) -> io::Result<(Arc<[u8]>, Meta)> {
-        Err(io::Error::from(io::ErrorKind::PermissionDenied))
-    }
-    fn stat(&self, p: &Path) -> io::Result<Meta> {
-        StdFs.stat(p)
-    }
-    fn read_dir(&self, p: &Path) -> io::Result<Vec<(String, Meta)>> {
-        StdFs.read_dir(p)
-    }
-    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
-        StdFs.canonicalize(p)
-    }
-    fn case_sensitive(&self, dir: &Path) -> bool {
-        StdFs.case_sensitive(dir)
-    }
-    fn fs_kind(&self, dir: &Path) -> FsKind {
-        StdFs.fs_kind(dir)
-    }
-}
-
 #[test]
 fn read_error_other_than_not_found_keeps_the_row() {
     let mut f = abc();
@@ -504,10 +465,17 @@ fn read_error_other_than_not_found_keeps_the_row() {
     // Change a.md on disk so its stat differs and a read is attempted.
     std::fs::write(f.root.join("a.md"), "A changed").unwrap();
     let listed = strings(&ABC);
+    // Stat still works.
+    let read = |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    let fs = Hooked {
+        inner: &StdFs,
+        read: &read,
+        stat_err: None,
+    };
     let (c, s) = reconcile(
         Some(&mut f.db),
         &rows,
-        &Unreadable,
+        &fs,
         &f.root,
         Some(&listed),
         &[],
