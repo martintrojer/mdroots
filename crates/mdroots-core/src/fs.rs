@@ -113,7 +113,7 @@ impl FileSystem for StdFs {
 
     /// `std::fs::canonicalize`; for a missing path, the longest existing
     /// ancestor is canonicalized and the missing tail appended (overlays of
-    /// new files). Donated from ramble 75b8285 src/lsp/uri.rs `canonical_path`.
+    /// new files). A `..` in the missing tail is folded lexically. Donated from ramble 75b8285 src/lsp/uri.rs `canonical_path`.
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
         let abs = if p.is_absolute() {
             p.to_path_buf()
@@ -127,11 +127,14 @@ impl FileSystem for StdFs {
         let mut tail = Vec::new();
         let mut cur = abs.as_path();
         while let Some(parent) = cur.parent() {
-            if let Some(name) = cur.file_name() {
-                tail.push(name.to_owned());
-            }
+            // `file_name` is `None` for a path ending in `..`.
+            tail.push(cur.file_name().unwrap_or("..".as_ref()).to_owned());
             if let Ok(mut c) = parent.canonicalize() {
                 c.extend(tail.iter().rev());
+                // What follows a folded `..` may exist again (a symlink, say).
+                if c.components().any(|x| x == Component::ParentDir) {
+                    return self.canonicalize(&clean_path(&c));
+                }
                 return Ok(c);
             }
             cur = parent;
@@ -458,6 +461,24 @@ mod tests {
             fs.canonicalize(&link.join("new.md")).unwrap(),
             real.canonicalize().unwrap().join("new.md")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_folds_parent_dirs_in_a_missing_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        for (input, want) in [
+            ("nope/../new.md", "new.md"),
+            ("nope/deeper/../../new.md", "new.md"),
+            ("nope/new.md/..", "nope"),
+            ("nope/../link/new.md", "real/new.md"),
+        ] {
+            let got = StdFs.canonicalize(&root.join(input)).unwrap();
+            assert_eq!(got, root.join(want), "{input}");
+        }
     }
 
     #[test]

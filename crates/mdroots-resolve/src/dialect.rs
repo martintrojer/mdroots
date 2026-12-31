@@ -175,6 +175,9 @@ fn yaml_top_scalar(text: &str, key: &str) -> Option<String> {
             q.split('"').next().unwrap_or("")
         } else if let Some(q) = v.strip_prefix('\'') {
             q.split('\'').next().unwrap_or("")
+        } else if v.starts_with('#') {
+            // Only a comment: the key has no value.
+            ""
         } else {
             v.split(" #").next().unwrap_or("").trim()
         };

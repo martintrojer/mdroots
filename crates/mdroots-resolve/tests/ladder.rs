@@ -536,6 +536,15 @@ fn code_mention_via_code_dirs() {
 }
 
 #[test]
+fn code_mention_of_an_indexed_file_with_a_hash_is_resolved() {
+    let root = Root::new(&["a.md", "c#.md"], &[]);
+    assert_eq!(
+        hit(&root.r("a.md", &code("c#.md"))),
+        (vec!["c#.md"], Some(FileRelative), Resolved)
+    );
+}
+
+#[test]
 fn code_mention_rules() {
     // Donated from ramble 75b8285 tests/codepath.rs (pure cases).
     let mut root = Root::new(

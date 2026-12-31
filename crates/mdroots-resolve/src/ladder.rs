@@ -12,7 +12,7 @@ use mdroots_syntax::{Confidence, Link, LinkKind, strip_position};
 
 use crate::env::ResolveEnv;
 use crate::keys::{KeyKind, KeyLookup, ResolveStep, title_slug};
-use crate::normalize::{Normalized, normalize, normalize_str, percent_decode};
+use crate::normalize::{Normalized, key_of, normalize, normalize_str, percent_decode};
 
 /// Code spans longer than this are never paths.
 const MAX_CODE_LEN: usize = 512;
@@ -605,7 +605,8 @@ fn code_mention(from: &str, link: &Link, ctx: &ResolveCtx) -> Resolution {
     let dir = parent(from);
     for cand in std::iter::once(text).chain(stripped) {
         if let Some((p, step)) = locate(cand, dir, ctx) {
-            let key = normalize_str(&p, true).key;
+            // `p` is a path on disk, not link text: `#` is part of the name.
+            let key = key_of(&p, true).0;
             let indexed = ctx
                 .lookup(KeyKind::Path, &key)
                 .iter()

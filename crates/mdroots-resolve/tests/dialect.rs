@@ -160,6 +160,12 @@ fn logseq_config_is_a_marker_only() {
 }
 
 #[test]
+fn mkdocs_docs_dir_with_only_a_comment_uses_the_default() {
+    let env = FakeEnv::new(&[("mkdocs.yml", "docs_dir: # default\n")]);
+    assert_eq!(detect(&env).docs_dir.as_deref(), Some("docs"));
+}
+
+#[test]
 fn mkdocs_docs_dir() {
     let env = FakeEnv::new(&[("mkdocs.yml", "site_name: X\ndocs_dir: site-docs\n")]);
     let c = detect(&env);
