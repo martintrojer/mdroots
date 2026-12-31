@@ -11,6 +11,7 @@
 //! used and `Frontmatter::error` says why. Unfenced headers (Logseq,
 //! MultiMarkdown, JSON) are read by small line or byte scanners.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -28,8 +29,8 @@ pub(crate) fn parse_block(
     range: Range<usize>,
     format: FrontmatterFormat,
 ) -> (Frontmatter, Vec<Element>) {
-    let (fm, entries) = read_block(src, range, format, None);
-    let elements = elements(src, &fm, &entries);
+    let (fm, entries, text) = read_block(src, range, format, None);
+    let elements = elements(&text, &fm, &entries);
     (fm, elements)
 }
 
@@ -45,14 +46,17 @@ pub(crate) fn fields(src: &str, fm: &Frontmatter) -> Box<[Field]> {
 }
 
 /// Read the block at `range`: the frontmatter and its entries, and the
-/// fields into `fields` when given.
-fn read_block(
-    src: &str,
+/// fields into `fields` when given. The last value is the text the entry
+/// ranges are to be searched in: `src`, or for TOML with comments a copy
+/// with them blanked (see [`blank_toml_comments`]).
+fn read_block<'a>(
+    src: &'a str,
     range: Range<usize>,
     format: FrontmatterFormat,
     fields: Option<&mut Vec<Field>>,
-) -> (Frontmatter, Vec<Entry>) {
+) -> (Frontmatter, Vec<Entry>, Cow<'a, str>) {
     let range = clamp(src, range);
+    let mut text = Cow::Borrowed(src);
     let mut entries: Vec<Entry> = Vec::new();
     let mut parsed_ok = true;
     let mut inner = range.clone();
@@ -69,7 +73,10 @@ fn read_block(
             if let Some(fields) = fields {
                 fields.extend(parsed.entries.iter().map(|e| to_field(e, &inner, None)));
             }
-            let mut ctx = Flatten::new(src, inner.clone(), kind, &mut entries);
+            if kind == FmKind::Toml {
+                text = blank_toml_comments(src, &inner);
+            }
+            let mut ctx = Flatten::new(&text, inner.clone(), kind, &mut entries);
             ctx.run(parsed.entries);
             parsed.error.or_else(|| {
                 (!parsed.parsed).then(|| "no `key: value` entries in the block".to_owned())
@@ -113,7 +120,7 @@ fn read_block(
         error,
     )
     .with_parsed(parsed_ok, inner);
-    (fm, entries)
+    (fm, entries, text)
 }
 
 /// A parsed entry as a public field, ranges absolute. `parent` is the
@@ -374,7 +381,7 @@ fn elements(src: &str, fm: &Frontmatter, entries: &[Entry]) -> Vec<Element> {
     for (i, e) in entries.iter().enumerate() {
         let span = clamp(src, e.src.clone());
         let from = if e.located {
-            value_start(src, &span)
+            value_start(src, &span, fm.format)
         } else {
             span.start
         };
@@ -513,12 +520,17 @@ fn wiki_links(src: &str, within: Range<usize>, out: &mut Vec<Element>) {
     }
 }
 
-/// Where the value starts in an entry's span: just past its first `:` or
-/// `=` (the key separator), else the span start.
-fn value_start(src: &str, span: &Range<usize>) -> usize {
-    src[span.clone()]
-        .find([':', '='])
-        .map_or(span.start, |i| span.start + i + 1)
+/// Where the value starts in an entry's span: just past its key separator,
+/// else the span start. TOML: the first `=` outside a quoted key; other
+/// formats: the first `:` or `=`.
+fn value_start(src: &str, span: &Range<usize>, format: FrontmatterFormat) -> usize {
+    let text = &src[span.clone()];
+    let separator = if format == FrontmatterFormat::Toml {
+        toml_assignment(text.lines().next().unwrap_or(""))
+    } else {
+        text.find([':', '='])
+    };
+    separator.map_or(span.start, |i| span.start + i + 1)
 }
 
 /// The first occurrence of `needle` in `src[within]` not glued to a word
@@ -833,7 +845,9 @@ impl<'a, 'o> Flatten<'a, 'o> {
             // the parser's own entries (flow maps, TOML tables, dotted
             // keys) cover the whole block and are found by key path.
             let (src, located) = if scanned != self.loc.inner {
-                (scanned, true)
+                // The scan ends a TOML array at its first unindented item.
+                let end = self.loc.toml_key(&self.path).map_or(0, |k| k.end);
+                (scanned.start..scanned.end.max(end), true)
             } else {
                 match self.locate_leaf() {
                     Some(r) => (r, true),
@@ -879,7 +893,8 @@ impl<'a, 'o> Flatten<'a, 'o> {
         // A dotted key is found by its full path: its parents may be written
         // across several, non-adjacent lines.
         if let Some(key) = self.loc.toml_key(&self.path) {
-            return Some(key.start..key.end);
+            // From the `=`, so the key's own bytes are never searched.
+            return Some(key.value - 1..key.end);
         }
         let depth = self.path.len() - 1;
         let parent = self.resolve_span(depth)?;
@@ -891,21 +906,42 @@ impl<'a, 'o> Flatten<'a, 'o> {
 }
 
 /// Split a TOML dotted key (`a."b.c".d`) on dots outside quotes; quotes are
-/// removed from each part.
+/// removed from each part and escapes in `"…"` parts decoded.
 fn toml_key_path(h: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    for c in h.chars() {
+    let mut chars = h.chars();
+    while let Some(c) = chars.next() {
         match (quote, c) {
             (None, '"' | '\'') => quote = Some(c),
             (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') => cur.extend(toml_escape(&mut chars)),
             (None, '.') => parts.push(std::mem::take(&mut cur).trim().to_owned()),
             (_, c) => cur.push(c),
         }
     }
     parts.push(cur.trim().to_owned());
     parts
+}
+
+/// The character of the escape whose `\` was just read from `chars`.
+fn toml_escape(chars: &mut std::str::Chars<'_>) -> Option<char> {
+    let c = chars.next()?;
+    let digits = match c {
+        'b' => return Some('\u{8}'),
+        't' => return Some('\t'),
+        'n' => return Some('\n'),
+        'f' => return Some('\u{c}'),
+        'r' => return Some('\r'),
+        'e' => return Some('\u{1b}'),
+        'x' => 2,
+        'u' => 4,
+        'U' => 8,
+        other => return Some(other),
+    };
+    let hex: String = chars.by_ref().take(digits).collect();
+    u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
 }
 
 /// Where the headers and assignments of a TOML block are written; the first
@@ -918,11 +954,10 @@ struct TomlLayout {
     keys: HashMap<Vec<String>, TomlKey>,
 }
 
-/// One `key = value` assignment: from its key, and from after its `=`, to the
-/// end of the value's last line.
+/// One `key = value` assignment: from after its `=` to the end of the value's
+/// last line.
 #[derive(Clone, Copy)]
 struct TomlKey {
-    start: usize,
     value: usize,
     end: usize,
 }
@@ -941,7 +976,8 @@ impl TomlState {
         self.multiline.is_none() && self.depth == 0
     }
 
-    fn advance(&mut self, line: &str) {
+    /// Read one line; returns where its comment starts, if it has one.
+    fn advance(&mut self, line: &str) -> Option<usize> {
         let b = line.as_bytes();
         let mut i = 0;
         while i < b.len() {
@@ -959,7 +995,7 @@ impl TomlState {
                 continue;
             }
             match c {
-                b'#' => return,
+                b'#' => return Some(i),
                 b'"' | b'\'' if b[i..].starts_with(&[c; 3]) => {
                     self.multiline = Some(c);
                     i += 3;
@@ -977,18 +1013,49 @@ impl TomlState {
             }
             i += 1;
         }
+        None
     }
+}
+
+/// `src`, or if the TOML block `inner` has comments, `src` up to the end of
+/// the block with each comment byte replaced by a space: offsets are kept and
+/// comments are never searched for keys, links or tags.
+fn blank_toml_comments<'a>(src: &'a str, inner: &Range<usize>) -> Cow<'a, str> {
+    let mut state = TomlState::default();
+    let mut out = String::new();
+    let mut copied = 0;
+    for (at, line) in iter_lines(&src[inner.clone()]) {
+        if let Some(hash) = state.advance(line) {
+            out.push_str(&src[copied..inner.start + at + hash]);
+            out.extend(std::iter::repeat_n(' ', line.len() - hash));
+            copied = inner.start + at + line.len();
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(src);
+    }
+    out.push_str(&src[copied..inner.end]);
+    Cow::Owned(out)
 }
 
 /// The byte offset of the first `=` of `line` outside quotes, before any
 /// comment.
 fn toml_assignment(line: &str) -> Option<usize> {
+    find_unquoted(line, '=')
+}
+
+/// The byte offset of the first `target` of `line` outside quotes, before any
+/// comment. Only `"…"` strings have escapes.
+fn find_unquoted(line: &str, target: char) -> Option<usize> {
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (i, c) in line.char_indices() {
         match (quote, c) {
+            _ if escaped => escaped = false,
             (None, '"' | '\'') => quote = Some(c),
             (Some(q), c) if c == q => quote = None,
-            (None, '=') => return Some(i),
+            (Some('"'), '\\') => escaped = true,
+            (None, c) if c == target => return Some(i),
             (None, '#') => break,
             _ => {}
         }
@@ -1019,7 +1086,8 @@ fn build_toml_layout(src: &str, inner: &Range<usize>) -> TomlLayout {
                 }
                 let t = t.trim_end();
                 table = (!t.starts_with("[[")).then(|| {
-                    toml_key_path(t.trim_start_matches('[').split(']').next().unwrap_or(""))
+                    let name = t.trim_start_matches('[');
+                    toml_key_path(&name[..find_unquoted(name, ']').unwrap_or(name.len())])
                 });
                 if let Some(path) = &table {
                     let next = src[at..inner.end]
@@ -1036,7 +1104,6 @@ fn build_toml_layout(src: &str, inner: &Range<usize>) -> TomlLayout {
                 path.extend(toml_key_path(&t[..eq]));
                 let start = at + l.len() - t.len();
                 let key = TomlKey {
-                    start,
                     value: start + eq + 1,
                     end: inner.end,
                 };

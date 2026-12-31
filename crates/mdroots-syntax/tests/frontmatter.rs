@@ -1302,3 +1302,104 @@ fn unfenced_detection_prose_crlf_bom_and_unclosed_json() {
         None
     );
 }
+
+/// The source text of each frontmatter link. An LF block must also parse
+/// (the parser rejects the `\r` that ends a CRLF TOML block).
+fn fm_link_spans(src: &str) -> Vec<(usize, &str)> {
+    let doc = md(src);
+    if !src.contains('\r') {
+        assert_eq!(fm(&doc).error, None, "{src}");
+    }
+    fm_links(&doc)
+        .iter()
+        .map(|l| (l.range.start, &src[l.range.clone()]))
+        .collect()
+}
+
+/// The one link expected: `needle` at its last occurrence in `src`.
+fn last<'a>(src: &str, needle: &'a str) -> Vec<(usize, &'a str)> {
+    vec![(src.rfind(needle).expect("needle"), needle)]
+}
+
+#[test]
+fn toml_quoted_key_separators_are_not_value_starts() {
+    for key in [
+        "\"a:[[fake]]\".b",
+        "\"a=[[fake]]\".b",
+        "'a:[[fake]]'.b",
+        "\"a:[[fake]]\"",
+        "\"a=[[fake]]\"",
+    ] {
+        let src = format!("+++\n{key} = \"[[real]]\"\n+++\n");
+        assert_eq!(fm_link_spans(&src), last(&src, "[[real]]"));
+    }
+    for key in ["\"a=x.md\".b", "\"a:x.md\".b", "\"a=x.md\""] {
+        let src = format!("+++\n{key} = \"x.md\"\n+++\n");
+        assert_eq!(fm_link_spans(&src), last(&src, "x.md"));
+    }
+    let src = "+++\nt = {\"a=[[fake]]\" = \"[[real]]\"}\n+++\n";
+    assert_eq!(fm_link_spans(src), last(src, "[[real]]"));
+}
+
+#[test]
+fn toml_comments_in_values_carry_no_links() {
+    for body in [
+        "a = [\n# [[fake]]\n\"[[real]]\",\n]",
+        "a = [\n\"[[real]]\", # [[fake]]\n]",
+        "a = \"[[real]]\" # [[fake]]",
+        "[t]\na = \"[[real]]\" # [[fake]]",
+        "t.a = [\n# [[fake]]\n\"[[real]]\",\n] # [[fake]]",
+        "t = {b = \"[[real]]\"} # [[fake]]",
+    ] {
+        // In a CRLF block the parser rejects, an unindented array has no value.
+        let crlf = (!body.contains("[\n") && !body.contains("[ #")).then_some("\r\n");
+        for eol in std::iter::once("\n").chain(crlf) {
+            let src = format!("+++\n{body}\n+++\n").replace('\n', eol);
+            assert_eq!(fm_link_spans(&src), last(&src, "[[real]]"), "{src:?}");
+        }
+    }
+    for body in [
+        "a = [\n# é x.md\n\"x.md\",\n]",
+        "t.a = [ # x.md\n\"x.md\",\n]",
+    ] {
+        let src = format!("+++\n{body}\n+++\n");
+        assert_eq!(fm_link_spans(&src), last(&src, "x.md"));
+    }
+    // A `#` inside a string is not a comment.
+    let src = "+++\na = \"\"\"\n# [[real]]\n\"\"\"\n+++\n";
+    assert_eq!(fm_link_spans(src), last(src, "[[real]]"));
+
+    let src = "+++\ntags = [\n# one\n\"one\",\n]\n+++\n";
+    let doc = md(src);
+    let at = src.rfind("one").unwrap();
+    assert_eq!(fm_tags(&doc)[0].range, at..at + 3);
+}
+
+#[test]
+fn toml_escaped_quotes_in_keys() {
+    for key in [
+        "\"a\\\"b\".c",
+        "\"a\\\"=b\"",
+        "\"a\\\"=b\".c",
+        "\"a\\\"=[[fake]]\"",
+        "\"a\\\\\".c",
+        "\"\\u0041\".c",
+        "'a\\'.c",
+    ] {
+        let src = format!("+++\n{key} = \"[[real]]\"\n+++\n");
+        assert_eq!(fm_link_spans(&src), last(&src, "[[real]]"));
+    }
+}
+
+#[test]
+fn toml_table_headers_with_bracket_in_quoted_key() {
+    for header in ["[\"a]b\"]", "[\"a\\\"]b\"]", "['a]b'] # ]"] {
+        let src = format!("+++\n[a]\nk = \"[[one]]\"\n{header}\nk = \"[[two]]\"\n+++\n");
+        let spans: Vec<&str> = fm_link_spans(&src).iter().map(|s| s.1).collect();
+        assert_eq!(spans, ["[[one]]", "[[two]]"], "{header}");
+    }
+    // The quoted table comes first: `[a]` must not resolve into it.
+    let src = "+++\n[\"a]b\"]\nk = \"[[two]]\"\n[\"a\"]\nk = \"[[one]]\"\n+++\n";
+    let spans: Vec<&str> = fm_link_spans(src).iter().map(|s| s.1).collect();
+    assert_eq!(spans, ["[[two]]", "[[one]]"]);
+}
