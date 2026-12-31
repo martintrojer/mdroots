@@ -25,13 +25,6 @@ impl Regions {
         }
     }
 
-    /// All of `src` in one context.
-    pub(crate) fn whole(src: &str, ctx: Context) -> Self {
-        let mut r = Regions::new(src.len());
-        r.push(0..src.len(), ctx);
-        r
-    }
-
     /// Mark `range` (clamped to the source) as `ctx`. Empty ranges are ignored.
     pub(crate) fn push(&mut self, range: Range<usize>, ctx: Context) {
         let end = range.end.min(self.len);

@@ -283,6 +283,7 @@ fn empty_frontmatter_blocks() {
         assert_eq!(fm.format, *format, "{src:?}");
         assert_eq!(fm.range, *range, "{src:?}");
         assert!(fm.entries().is_empty(), "{src:?}");
+        assert_eq!(fm.error, None, "{src:?}");
     }
     // The body after an empty block still parses: no rule eats the heading.
     let doc = md("---\n\n---\n# H\n");

@@ -53,10 +53,6 @@ pub(crate) struct Slugger {
 }
 
 impl Slugger {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
     pub(crate) fn unique(&mut self, base: &str) -> String {
         let Some(&start) = self.next.get(base) else {
             self.next.insert(base.to_owned(), 1);

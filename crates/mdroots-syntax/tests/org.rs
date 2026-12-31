@@ -1,7 +1,5 @@
 //! The org structure pass, through the public `parse`.
 
-use std::path::Path;
-
 use mdroots_syntax::{
     Anchor, Confidence, Context, Dialect, Document, FrontmatterFormat, Link, LinkKind, TagSyntax,
     Value, parse,
@@ -260,10 +258,7 @@ fn doc_link(src: &str) -> Link {
     let ls: Vec<_> = doc.links().collect();
     assert_eq!(ls.len(), 1, "{src:?}: {ls:#?}");
     let l = ls[0].clone();
-    assert_eq!(
-        &src[l.range.clone()],
-        src[l.range.clone()].trim_start_matches('!')
-    );
+    assert!(!src[l.range.clone()].starts_with('!'), "{src:?}");
     l
 }
 
@@ -302,15 +297,6 @@ fn multiple_links_in_one_code_span_and_between_code_spans() {
         .map(|l| l.target().raw())
         .collect();
     assert_eq!(inline_code, ["in1", "in2", "in3", "in4"]);
-}
-
-#[test]
-fn detect_dialect() {
-    assert_eq!(Dialect::detect_from_path(Path::new("a.org")), Dialect::Org);
-    assert_eq!(
-        Dialect::detect_from_path(Path::new("a.md")),
-        Dialect::Markdown
-    );
 }
 
 #[test]
