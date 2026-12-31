@@ -3,12 +3,14 @@
 //! [zk](https://github.com/zk-org/zk) and [Obsidian](https://obsidian.md)
 //! configs.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::sync::Arc;
 
-use mdroots::{Cancel, ErrorKind, NoEnumerator, Options, TextEdit, Workspace, WorkspaceEdit};
+use common::{both, opts, p};
+use mdroots::{Cancel, ErrorKind, TextEdit, Workspace, WorkspaceEdit};
 use mdroots_core::MemFs;
-use mdroots_roots::probe::FakeProbe;
 
 const SRC: &str = "# Main\n\nIntro line.\n\n## Ideas\n\nA thought.\n\nTail.\n";
 
@@ -18,22 +20,10 @@ fn ws(files: &[(&str, &str)], at: &str) -> Workspace {
 
 /// The workspace and its file system (to change files behind its back).
 fn ws_fs(files: &[(&str, &str)], at: &str) -> (Workspace, Arc<MemFs>) {
-    let mut fs = MemFs::new();
-    let mut probe = FakeProbe::new().home("/h");
-    for (path, text) in files {
-        fs = fs.with_file(path, text);
-        probe = probe.file(path, text);
-    }
+    let (fs, probe) = both(files);
     let fs = Arc::new(fs);
-    let opts = Options::default()
-        .fs(fs.clone())
-        .probe(Arc::new(probe))
-        .enumerator(Arc::new(NoEnumerator));
+    let opts = opts(fs.clone(), Arc::new(probe));
     (Workspace::open_for(Path::new(at), opts).unwrap(), fs)
-}
-
-fn p(s: &str) -> PathBuf {
-    PathBuf::from(s)
 }
 
 /// The byte range of `needle` in `hay` through the end of `until`.

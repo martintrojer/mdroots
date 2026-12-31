@@ -2,41 +2,16 @@
 //! [`Workspaces`]. Trees are in memory (`MemFs` with a `FakeProbe` holding
 //! the same files) or temp dirs.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use common::{HookedFs, Op, both, open, opts, p};
 use mdroots::{
-    Cancel, ErrorKind, FileSystem, IndexMode, NoEnumerator, Options, StdFs, StdProbe, TextEdit,
-    Workspace, Workspaces,
+    Cancel, ErrorKind, IndexMode, NoEnumerator, Options, StdFs, StdProbe, TextEdit, Workspace,
+    Workspaces,
 };
-use mdroots_core::MemFs;
-use mdroots_roots::probe::FakeProbe;
-
-fn p(s: &str) -> PathBuf {
-    PathBuf::from(s)
-}
-
-fn both(files: &[(&str, &str)]) -> (MemFs, FakeProbe) {
-    let mut fs = MemFs::new();
-    let mut probe = FakeProbe::new().home("/h");
-    for (path, text) in files {
-        fs = fs.with_file(path, text);
-        probe = probe.file(path, text);
-    }
-    (fs, probe)
-}
-
-fn opts(fs: Arc<dyn FileSystem>, probe: Arc<dyn mdroots::Probe>) -> Options {
-    Options::default()
-        .fs(fs)
-        .probe(probe)
-        .enumerator(Arc::new(NoEnumerator))
-}
-
-fn open(files: &[(&str, &str)], at: &str) -> Workspace {
-    let (fs, probe) = both(files);
-    Workspace::open_for(Path::new(at), opts(Arc::new(fs), Arc::new(probe))).unwrap()
-}
 
 #[test]
 fn outline_in_source_order() {
@@ -563,39 +538,19 @@ fn rename_does_not_write_a_stem_another_note_shares_after_the_move() {
 
 #[test]
 fn rename_note_takes_the_store_lock_once() {
-    use std::io;
     use std::sync::mpsc;
     use std::time::Duration;
 
     /// Pauses `stat` of one path until told to go on.
     struct Pausing {
-        inner: MemFs,
         at: PathBuf,
         paused: Mutex<mpsc::Sender<()>>,
         go: Mutex<mpsc::Receiver<()>>,
     }
-    impl FileSystem for Pausing {
-        fn read(&self, p: &Path) -> io::Result<(Arc<[u8]>, mdroots_core::Meta)> {
-            self.inner.read(p)
-        }
-        fn stat(&self, p: &Path) -> io::Result<mdroots_core::Meta> {
-            if p == self.at {
-                self.paused.lock().unwrap().send(()).unwrap();
-                self.go.lock().unwrap().recv().unwrap();
-            }
-            self.inner.stat(p)
-        }
-        fn read_dir(&self, p: &Path) -> io::Result<Vec<(String, mdroots_core::Meta)>> {
-            self.inner.read_dir(p)
-        }
-        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
-            self.inner.canonicalize(p)
-        }
-        fn case_sensitive(&self, d: &Path) -> bool {
-            self.inner.case_sensitive(d)
-        }
-        fn fs_kind(&self, d: &Path) -> mdroots_core::FsKind {
-            self.inner.fs_kind(d)
+    fn pause(s: &Pausing, op: Op, p: &Path) {
+        if op == Op::Stat && p == s.at {
+            s.paused.lock().unwrap().send(()).unwrap();
+            s.go.lock().unwrap().recv().unwrap();
         }
     }
 
@@ -607,12 +562,12 @@ fn rename_note_takes_the_store_lock_once() {
     let (fs, probe) = both(&files);
     let (paused_tx, paused_rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel();
-    let fs = Arc::new(Pausing {
-        inner: fs,
+    let state = Pausing {
         at: p("/v/new.md"),
         paused: Mutex::new(paused_tx),
         go: Mutex::new(go_rx),
-    });
+    };
+    let fs = HookedFs::new(fs, state, pause);
     let ws =
         Arc::new(Workspace::open_for(Path::new("/v/a.md"), opts(fs, Arc::new(probe))).unwrap());
     let (done_tx, done_rx) = mpsc::channel();
@@ -1415,42 +1370,21 @@ fn rename_stem_collision_created_and_resolved() {
 
 #[test]
 fn rename_note_cancels_mid_cold_backlink_build_without_partial_cache() {
-    use mdroots_core::{FsKind, Meta};
-    use std::io;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    struct CancelOnStatFs {
-        inner: MemFs,
+    struct CancelOnStat {
         armed: AtomicBool,
         cancel: Cancel,
         after_cancel_stats: AtomicUsize,
     }
-
-    impl FileSystem for CancelOnStatFs {
-        fn read(&self, p: &Path) -> io::Result<(Arc<[u8]>, Meta)> {
-            self.inner.read(p)
+    fn on_stat(s: &CancelOnStat, op: Op, p: &Path) {
+        if op != Op::Stat || !s.armed.load(Ordering::Relaxed) {
+            return;
         }
-        fn stat(&self, p: &Path) -> io::Result<Meta> {
-            if self.armed.load(Ordering::Relaxed) {
-                if p.ends_with("trigger-cancel.txt") {
-                    self.cancel.cancel();
-                } else if p.ends_with("after-cancel.txt") {
-                    self.after_cancel_stats.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            self.inner.stat(p)
-        }
-        fn read_dir(&self, p: &Path) -> io::Result<Vec<(String, Meta)>> {
-            self.inner.read_dir(p)
-        }
-        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
-            self.inner.canonicalize(p)
-        }
-        fn case_sensitive(&self, dir: &Path) -> bool {
-            self.inner.case_sensitive(dir)
-        }
-        fn fs_kind(&self, dir: &Path) -> FsKind {
-            self.inner.fs_kind(dir)
+        if p.ends_with("trigger-cancel.txt") {
+            s.cancel.cancel();
+        } else if p.ends_with("after-cancel.txt") {
+            s.after_cancel_stats.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -1464,12 +1398,12 @@ fn rename_note_cancels_mid_cold_backlink_build_without_partial_cache() {
     ];
     let (mem, probe) = both(&files);
     let cancel = Cancel::new();
-    let fs = Arc::new(CancelOnStatFs {
-        inner: mem,
+    let state = CancelOnStat {
         armed: AtomicBool::new(false),
         cancel: cancel.clone(),
         after_cancel_stats: AtomicUsize::new(0),
-    });
+    };
+    let fs = HookedFs::new(mem, state, on_stat);
     let ws =
         Workspace::open_for(Path::new("/v/target.md"), opts(fs.clone(), Arc::new(probe))).unwrap();
 

@@ -7,6 +7,7 @@ use std::path::Path;
 use mdroots_core::{Cancel, Error, ErrorKind};
 use mdroots_syntax::slug;
 
+use crate::fixes::join;
 use crate::rename::{TextEdit, WorkspaceEdit};
 use crate::workspace::Workspace;
 
@@ -68,24 +69,13 @@ impl Workspace {
             s => s,
         };
         let dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
-        let taken = |name: &str| {
-            let r = match dir.is_empty() {
-                true => name.to_owned(),
-                false => format!("{dir}/{name}"),
-            };
-            store.document(&r).is_some() || self.fs().stat(&self.abs(&r)).is_ok()
-        };
-        let name = (1..)
+        let new_rel = (1..)
             .map(|n| match n {
-                1 => format!("{stem}.{ext}"),
-                n => format!("{stem}-{n}.{ext}"),
+                1 => join(dir, &format!("{stem}.{ext}")),
+                n => join(dir, &format!("{stem}-{n}.{ext}")),
             })
-            .find(|n| !taken(n))
+            .find(|r| store.document(r).is_none() && self.fs().stat(&self.abs(r)).is_err())
             .expect("unbounded counter");
-        let new_rel = match dir.is_empty() {
-            true => name,
-            false => format!("{dir}/{name}"),
-        };
         // link_to takes the store lock itself.
         drop(store);
         let new_abs = self.abs(&new_rel);

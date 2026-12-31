@@ -55,7 +55,6 @@ impl Workspace {
 
     /// Root-relative paths of orphan notes (no other note links to them).
     pub(crate) fn orphan_rels(&self) -> Result<BTreeSet<String>, Error> {
-        self.require_full_index()?;
         let store = self.store();
         Ok(store
             .graph_orphans()
@@ -66,7 +65,6 @@ impl Workspace {
 
     /// Root-relative paths of notes missing at least one backlink.
     pub(crate) fn missing_backlink_target_rels(&self) -> Result<BTreeSet<String>, Error> {
-        self.require_full_index()?;
         let store = self.store();
         Ok(store
             .graph_missing_backlinks()
