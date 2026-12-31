@@ -207,7 +207,7 @@ fn backlinks_after_an_overlay_match_a_fresh_store() {
         .with_file("b.md", "[[c]]\n")
         .with_file("c.md", "[[a]]\n");
     let mut s = mem(fs);
-    // Built before the overlay, so the overlay must drop the cached index.
+    // Built before the overlay, so the overlay must patch the cached index.
     assert_eq!(froms(&s.backlinks("b.md")), ["a.md"]);
 
     let text = "[[b]] and again [[b]]\n";
@@ -757,7 +757,7 @@ fn vote_counts_referencing_non_external_links_only() {
 }
 
 #[test]
-fn vote_cache_is_dropped_by_set_overlay() {
+fn vote_cache_is_updated_by_set_overlay() {
     let mut s = mem(MemFs::new()
         .with_file("/a.md", "[b](b.md)\n")
         .with_file("/b.md", ""));

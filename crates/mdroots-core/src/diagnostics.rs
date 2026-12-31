@@ -139,13 +139,10 @@ impl DiagnosticPolicy {
                 }
             }
         }
-        for (l, r) in store.links(root_rel) {
-            if diagnosable(&l)
-                && let Some(d) = self.link_diagnostic(store, &l, r)
-            {
-                out.push(d);
-            }
-        }
+        out.extend(
+            doc.links()
+                .filter_map(|l| self.diagnostic_for_link(store, root_rel, l)),
+        );
         out.sort_by_key(|d| (d.range.start, rank(d.code)));
         out
     }
@@ -175,7 +172,6 @@ impl DiagnosticPolicy {
         };
         let raw = l.target().raw();
         match r.status {
-            _ if r.hint => None,
             LinkStatus::Broken if self.lazy && !stat_checkable(l) => Some(diag(
                 Severity::Hint,
                 DiagCode::NotInWorkingSet,

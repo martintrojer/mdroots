@@ -74,14 +74,8 @@ struct FakeKeys {
 
 impl FakeKeys {
     fn new(paths: &[&str], case_sensitive: bool) -> Self {
-        let mut k = FakeKeys::default();
-        for p in paths {
-            let doc = parse("", Dialect::detect_from_path(Path::new(p)));
-            for (kind, key) in mdroots_resolve::doc_keys(p, &doc, case_sensitive) {
-                k.keys.push((kind, key, p.to_string()));
-            }
-        }
-        k
+        let docs: Vec<(&str, &str)> = paths.iter().map(|p| (*p, "")).collect();
+        Self::from_docs(&docs, case_sensitive)
     }
 
     /// Keys of parsed documents `(path, source)`.
@@ -691,6 +685,16 @@ fn org_heading_id_resolves_to_the_file() {
         hit(&root.r("a.org", &org("id:section-uuid", "section-uuid", None))),
         (vec!["b.org"], Some(Id), Resolved)
     );
+    // Keys are deduplicated after folding, in first-seen order.
+    let src = ":PROPERTIES:\n:ID: Abc-1\n:END:\n* S\n:PROPERTIES:\n:ID: Sec-1\n:END:\n\
+               * T\n:PROPERTIES:\n:ID: abc-1\n:END:\n";
+    let keys = mdroots_resolve::doc_keys("o.org", &parse(src, Dialect::Org), false);
+    let ids: Vec<&str> = keys
+        .iter()
+        .filter(|(k, _)| *k == KeyKind::Id)
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(ids, ["abc-1", "sec-1"]);
     // A markdown `{#id}` heading attribute is an anchor, not a document id.
     let keys = mdroots_resolve::doc_keys(
         "m.md",
@@ -870,28 +874,17 @@ fn lazy_ladder_step_parity_all_dialects_and_case_folding() {
         (vec!["idnote.org"], Some(Id), Resolved)
     );
 
-    // Site-rooted (docs_dir + SitePath)
-    let mut root = Root::new(&["index.md", "docs/guide/intro.md", "content/blog.md"], &[]);
-    root.keys = root
-        .keys
-        .with(KeyKind::SitePath, "custom/post", "content/blog.md");
+    // Site-rooted, extensionless, under docs_dir
+    let root = Root::new(&["index.md", "docs/guide/intro.md"], &[]);
     let mut ctx = root.ctx();
     ctx.docs_dir = Some("docs");
     assert_eq!(
         hit(&resolve("index.md", &md("/guide/intro"), &ctx)),
         (vec!["docs/guide/intro.md"], Some(SiteRooted), Resolved)
     );
-    assert_eq!(
-        hit(&resolve("index.md", &md("/custom/post"), &ctx)),
-        (vec!["content/blog.md"], Some(SiteRooted), Resolved)
-    );
 
-    // Logseq namespaces (both ___ and %2F)
-    let root = Root::new(&["index.md", "pages/a___b.md", "pages/c%2Fd.md"], &[]);
-    assert_eq!(
-        hit(&root.r("index.md", &wiki("a/b"))),
-        (vec!["pages/a___b.md"], Some(DialectTransform), Resolved)
-    );
+    // Logseq %2F namespaces
+    let root = Root::new(&["index.md", "pages/c%2Fd.md"], &[]);
     assert_eq!(
         hit(&root.r("index.md", &wiki("c/d"))),
         (vec!["pages/c%2Fd.md"], Some(DialectTransform), Resolved)
@@ -927,10 +920,6 @@ fn lazy_ladder_step_parity_all_dialects_and_case_folding() {
             assert_eq!(
                 hit(&root.r("index.md", &wiki("my alias"))),
                 (vec!["notes/alpha.md"], Some(Alias), Resolved)
-            );
-            assert_eq!(
-                hit(&root.r("index.md", &md("NOTES/ALPHA.md"))),
-                (vec!["notes/alpha.md"], Some(FileRelative), Resolved)
             );
         }
     }

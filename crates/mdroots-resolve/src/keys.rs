@@ -59,33 +59,6 @@ pub fn doc_keys(
     case_sensitive: bool,
 ) -> Vec<(KeyKind, String)> {
     let fm = doc.frontmatter();
-    let facts = Facts {
-        id: fm.and_then(|f| f.id()),
-        // Markdown `{#id}` attributes are anchors, not document ids.
-        heading_ids: match doc.dialect() {
-            Dialect::Org => doc.headings().filter_map(|h| h.id()).collect(),
-            _ => Vec::new(),
-        },
-        title: fm.and_then(|f| f.title()),
-        h1: doc.headings().find(|h| h.level == 1).map(|h| &*h.text),
-        aliases: fm.map(|f| f.aliases()).unwrap_or_default(),
-        site_path: fm.and_then(|f| f.site_path()),
-    };
-    keys_from(root_rel_path, &facts, case_sensitive)
-}
-
-/// What `doc_keys` reads from a document.
-#[derive(Default)]
-struct Facts<'a> {
-    id: Option<&'a str>,
-    heading_ids: Vec<&'a str>,
-    title: Option<&'a str>,
-    h1: Option<&'a str>,
-    aliases: Vec<&'a str>,
-    site_path: Option<&'a str>,
-}
-
-fn keys_from(root_rel_path: &str, f: &Facts, case_sensitive: bool) -> Vec<(KeyKind, String)> {
     let mut out: Vec<(KeyKind, String)> = Vec::new();
     let mut push = |kind: KeyKind, key: String| {
         if !key.is_empty() && !out.iter().any(|(k, v)| *k == kind && *v == key) {
@@ -99,7 +72,12 @@ fn keys_from(root_rel_path: &str, f: &Facts, case_sensitive: bool) -> Vec<(KeyKi
     push(KeyKind::Path, path);
     push(KeyKind::Stem, stem);
 
-    for id in f.id.iter().chain(&f.heading_ids) {
+    // Markdown `{#id}` attributes are anchors, not document ids.
+    let heading_ids = (doc.dialect() == Dialect::Org)
+        .then(|| doc.headings().filter_map(|h| h.id()))
+        .into_iter()
+        .flatten();
+    for id in fm.and_then(|f| f.id()).into_iter().chain(heading_ids) {
         push(KeyKind::Id, key(id));
     }
     let file_name = root_rel_path
@@ -109,13 +87,15 @@ fn keys_from(root_rel_path: &str, f: &Facts, case_sensitive: bool) -> Vec<(KeyKi
     if let Some(id) = id_prefix(file_name) {
         push(KeyKind::Id, id.to_owned());
     }
-    for title in [f.title, f.h1].into_iter().flatten() {
+    let title = fm.and_then(|f| f.title());
+    let h1 = doc.headings().find(|h| h.level == 1).map(|h| &*h.text);
+    for title in [title, h1].into_iter().flatten() {
         push(KeyKind::TitleSlug, title_slug(title));
     }
-    for alias in &f.aliases {
+    for alias in fm.map(|f| f.aliases()).unwrap_or_default() {
         push(KeyKind::Alias, key(alias));
     }
-    if let Some(site) = f.site_path {
+    if let Some(site) = fm.and_then(|f| f.site_path()) {
         push(KeyKind::SitePath, key(site.trim_matches('/')));
     }
     out
@@ -132,46 +112,4 @@ pub(crate) fn title_slug(s: &str) -> String {
 fn id_prefix(file_name: &str) -> Option<&str> {
     let n = file_name.bytes().take_while(u8::is_ascii_digit).count();
     (12..=14).contains(&n).then(|| &file_name[..n])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Frontmatter facts as the syntax_frontmatter accessors return them;
-    /// tests/normalize.rs covers the same keys through parse().
-    #[test]
-    fn keys_from_frontmatter_facts() {
-        let facts = Facts {
-            id: Some("Abc-1"),
-            heading_ids: vec!["Sec-1", "abc-1"],
-            title: Some("My Title"),
-            h1: Some("Heading One"),
-            aliases: vec!["Other Name", "Caf%C3%A9", "Other Name"],
-            site_path: Some("/posts/My-Post/"),
-        };
-        let got = keys_from("Notes/202101011200 x.md", &facts, false);
-        let want: Vec<(KeyKind, String)> = [
-            (KeyKind::Path, "notes/202101011200 x"),
-            (KeyKind::Stem, "202101011200 x"),
-            (KeyKind::Id, "abc-1"),
-            (KeyKind::Id, "sec-1"),
-            (KeyKind::Id, "202101011200"),
-            (KeyKind::TitleSlug, "my-title"),
-            (KeyKind::TitleSlug, "heading-one"),
-            (KeyKind::Alias, "other name"),
-            (KeyKind::Alias, "caf\u{e9}"),
-            (KeyKind::SitePath, "posts/my-post"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k, v.to_owned()))
-        .collect();
-        assert_eq!(got, want);
-
-        // Case-sensitive roots keep case except in the title slug.
-        let got = keys_from("Notes/A.md", &facts, true);
-        assert!(got.contains(&(KeyKind::Id, "Abc-1".into())));
-        assert!(got.contains(&(KeyKind::TitleSlug, "my-title".into())));
-        assert!(got.contains(&(KeyKind::SitePath, "posts/My-Post".into())));
-    }
 }

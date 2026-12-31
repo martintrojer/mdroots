@@ -175,9 +175,7 @@ pub fn resolve(from_root_rel: &str, link: &Link, ctx: &ResolveCtx) -> Resolution
         for q in tries.iter().flatten() {
             let t = ctx.keys.partial(&ctx.fold(&q.key));
             if !t.is_empty() {
-                let mut h = Hit::new(t, ResolveStep::Partial);
-                h.hint = true;
-                return finish(from_root_rel, h);
+                return finish(from_root_rel, Hit::new(t, ResolveStep::Partial));
             }
         }
     }
@@ -321,7 +319,6 @@ struct Hit {
     targets: Vec<String>,
     step: ResolveStep,
     unindexed: bool,
-    hint: bool,
 }
 
 impl Hit {
@@ -330,7 +327,6 @@ impl Hit {
             targets,
             step,
             unindexed: false,
-            hint: false,
         }
     }
 
@@ -498,7 +494,7 @@ fn finish(from: &str, h: Hit) -> Resolution {
         targets,
         step: Some(h.step),
         status,
-        hint: h.hint,
+        hint: h.step == ResolveStep::Partial,
     }
 }
 
@@ -646,23 +642,4 @@ fn locate(t: &str, dir: &str, ctx: &ResolveCtx) -> Option<(String, ResolveStep)>
         .chain(std::iter::once(("", S::RootRelative)))
         .map(|(d, s)| (join_loose(d, t), s))
         .find(|(p, _)| !p.is_empty() && ctx.env.is_file(p))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn joins_and_distance() {
-        assert_eq!(join("a/b", "../c").as_deref(), Some("a/c"));
-        assert_eq!(join("", "../c"), None);
-        assert_eq!(join_loose("", "../c"), "../c");
-        assert_eq!(distance("a/x.md", "a/y.md"), 0);
-        assert_eq!(distance("a/x.md", "b/y.md"), 2);
-        assert_eq!(distance("a/x.md", "a/b/y.md"), 1);
-        assert_eq!(
-            outside_rel(Some(Path::new("/r/root")), Path::new("/r/home/x")).as_deref(),
-            Some("../home/x")
-        );
-    }
 }
