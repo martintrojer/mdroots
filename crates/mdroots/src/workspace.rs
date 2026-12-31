@@ -19,7 +19,7 @@ use mdroots_resolve::ladder::{LinkStatus, outside_rel};
 use mdroots_resolve::normalize::{normalize, percent_decode};
 use mdroots_roots::discover::{DiscoverOptions, Enumerator, discover};
 use mdroots_roots::probe::Probe;
-use mdroots_roots::registry::{DiscoverLock, Registry};
+use mdroots_roots::registry::{DiscoverLock, Registry, VerdictSource, lookup_valid_for};
 use mdroots_roots::{MemRegistry, RootMode};
 use mdroots_syntax::{
     Confidence, Context, Dialect, Document, Link, LinkKind, ParseOptions, PositionEncoding, parse,
@@ -68,7 +68,20 @@ fn link_dirs(fs: &dyn FileSystem, file: &Path) -> Vec<PathBuf> {
             if n.rooted || n.home || n.id_ref || n.is_external() {
                 return None;
             }
-            let target = PathBuf::from(percent_decode(link_path(l)));
+            // Decode and unify separators as `normalize` does (its key
+            // drops the extension, so it does not name the file on disk).
+            let mut path = percent_decode(link_path(l)).replace('\\', "/");
+            if n.scheme.is_some()
+                && path
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+            {
+                path.drain(..5);
+                if let Some(rest) = path.strip_prefix("//") {
+                    path = rest.strip_prefix("localhost").unwrap_or(rest).to_owned();
+                }
+            }
+            let target = PathBuf::from(path);
             if !target.components().any(|c| c == Component::ParentDir) {
                 return None;
             }
@@ -445,13 +458,24 @@ impl Workspace {
         let cache = opts.cache();
         let (d, root_id) = match &cache {
             Some(c) => {
-                let _lock = DiscoverLock::acquire(&c.dir)?;
-                let mut reg = c.registry();
-                // A registered root is taken as recorded: don't read the
-                // note for links then (a peer re-reads only changed files).
-                if reg.lookup(&file).is_none() {
+                // A root discovery takes as recorded needs no links (a peer
+                // re-reads only changed files); a stale row, or a verdict
+                // that may be retried, is rediscovered and does. The note is
+                // read before `discover.lock`, so a slow read never stalls
+                // other processes' discovery.
+                let recorded =
+                    lookup_valid_for(&*c.registry(), &*probe, &file, &dopts.workspace_folders)
+                        .is_some_and(|r| {
+                            !matches!(
+                                r.verdict_source,
+                                VerdictSource::Rate | VerdictSource::Budget
+                            )
+                        });
+                if !recorded {
                     dopts.link_dirs = link_dirs(&*fs, &file);
                 }
+                let _lock = DiscoverLock::acquire(&c.dir)?;
+                let mut reg = c.registry();
                 let d = discover(&*probe, &mut *reg, &*enumerator, &file, &dopts, cancel);
                 let id = d.root.as_deref().and_then(|r| {
                     reg.lookup(r)

@@ -1265,15 +1265,42 @@ fn settings_report_the_severity_diagnostics_publish() {
 
 #[test]
 fn a_loose_root_holds_the_opened_notes_relative_link_dirs() {
-    let (fs, probe) = both(&[
+    for link in [
+        "../right/target.md",
+        "file:../right/target.md",
+        "..%5Cright%5Ctarget.md",
+    ] {
+        let text = format!("[t]({link})\n");
+        let (fs, probe) = both(&[
+            ("/h/w/left/open.md", text.as_str()),
+            ("/h/w/right/target.md", "# Target\n"),
+        ]);
+        let ws = Workspace::open_for(
+            Path::new("/h/w/left/open.md"),
+            opts(Arc::new(fs), Arc::new(probe)),
+        )
+        .unwrap();
+        assert_eq!(ws.root().path, p("/h/w"), "{link}");
+        assert_eq!(ws.root().mode, RootMode::Loose, "{link}");
+    }
+}
+
+#[test]
+fn a_stale_registry_row_is_rediscovered_with_the_link_dirs() {
+    let cache = tempfile::tempdir().unwrap();
+    let files = [
+        ("/h/w/left/.mdroots", ""),
         ("/h/w/left/open.md", "[t](../right/target.md)\n"),
         ("/h/w/right/target.md", "# Target\n"),
-    ]);
-    let ws = Workspace::open_for(
-        Path::new("/h/w/left/open.md"),
-        opts(Arc::new(fs), Arc::new(probe)),
-    )
-    .unwrap();
+    ];
+    let open = |files: &[(&str, &str)]| {
+        let (fs, probe) = both(files);
+        let o = opts(Arc::new(fs), Arc::new(probe)).cache_dir(cache.path().to_path_buf());
+        Workspace::open_for(Path::new("/h/w/left/open.md"), o).unwrap()
+    };
+    assert_eq!(open(&files).root().path, p("/h/w/left"));
+    // The marker is removed: the recorded row no longer holds.
+    let ws = open(&files[1..]);
     assert_eq!(ws.root().path, p("/h/w"));
     assert_eq!(ws.root().mode, RootMode::Loose);
 }
