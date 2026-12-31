@@ -29,7 +29,7 @@ with `report.py WORK/results.jsonl`; run.py prints them at the end. If any
 lspbench run or `zk index` failed, run.py then lists the failures and exits 1
 (report.py shows those cells as `failed`).
 """
-import argparse, json, os, shutil, subprocess, sys, tempfile, time
+import argparse, json, os, shlex, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LSPBENCH = os.path.join(HERE, '..', 'lspbench.py')
@@ -123,8 +123,8 @@ for size in a.sizes:
         cache = os.path.join(work, f'cache-{size}-{run}')
         shutil.rmtree(cache, ignore_errors=True)
         env = {'MDROOTS_CACHE_DIR': cache}
-        bench('mdroots-cold', size, run, nb, f'{MD} lsp', env)
-        bench('mdroots-warm', size, run, nb, f'{MD} lsp', env)
+        bench('mdroots-cold', size, run, nb, f'{shlex.quote(MD)} lsp', env)
+        bench('mdroots-warm', size, run, nb, f'{shlex.quote(MD)} lsp', env)
         bench('marksman', size, run, nb, 'marksman server')
         drop_zk_db(nb)
         bench('zk-noindex', size, run, nb, 'zk lsp')

@@ -44,15 +44,9 @@ def value(rs, key):
         f = 'first_nonempty' if key == 'completion_first' else 't'
         return fmt([r['methods'][meth].get(f) for r in rs if 'methods' in r], 'ms')
     if key == 'wall_ms': return fmt([r['wall_ms'] for r in rs], 'ms')
-    if key == 'diag_broken_t': return fmt([r.get('diag_broken_t') for r in rs], 'ms')
     if key in ('rss_peak_mb', 'phys_footprint_mb', 'phys_footprint_peak_mb'): return fmt([r.get(key) for r in rs], 'MB')
-    if key == 'init_ms': return fmt([r.get('init_ms') for r in rs], 'ms')
-    if key == 'diag_open_n':
-        v = sorted({str(r.get('diag_open_n', '-')) for r in rs}); return '/'.join(map(str, v))
-    if key == 'diag_files':
-        v = sorted({str(r.get('diag_files', '-')) for r in rs}); return '/'.join(map(str, v))
-    if key == 'n':
-        return '/'.join(str(sorted({r['methods'][m].get('n', '-') for r in rs}) ) for m in ('completion',))
+    if key in ('init_ms', 'diag_broken_t'): return fmt([r.get(key) for r in rs], 'ms')
+    if key in ('diag_open_n', 'diag_files'): return '/'.join(sorted({str(r.get(key, '-')) for r in rs}))
 
 CFGS = [('mdroots-cold', 'mdroots cold'), ('mdroots-warm', 'mdroots warm'), ('zk', 'zk (indexed)'),
         ('zk-noindex', 'zk (no index)'), ('marksman', 'marksman')]

@@ -18,7 +18,7 @@ for f in fs:
             for a in mm.group(1).split(','): aliases[slug(a.strip(' "\''))].append(f)
     mh=re.search(r'^# (.+)$',t,re.M)
     if mh: h1[slug(mh.group(1))].append(f)
-R=collections.Counter(); miss=[]; amb=0
+R=collections.Counter(); miss=[]
 for f in fs:
     inf=False
     for l in open(f,errors='ignore').read().splitlines():

@@ -30,6 +30,13 @@ if vim.fn.executable(bin) ~= 1 then
 end
 vim.lsp.config('mdroots', { cmd = { bin, 'lsp' }, cmd_env = { XDG_CACHE_HOME = dir .. '/cache' } })
 vim.cmd('runtime! plugin/mdroots.lua')
+-- The settings the client notifies the server of.
+local sent_settings
+vim.api.nvim_create_autocmd('LspNotify', {
+  callback = function(ev)
+    if ev.data.method == 'workspace/didChangeConfiguration' then sent_settings = ev.data.params.settings end
+  end,
+})
 
 local out, failed = {}, 0
 local function say(s) table.insert(out, s) end
@@ -82,7 +89,9 @@ local c = clients[1]
 if not c then return finish() end
 check('one client for all buffers', #clients == 1, 'clients=' .. #clients)
 check('root_dir nil', c.root_dir == nil, 'root_dir=' .. tostring(c.root_dir))
-check('settings block sent', type(c.settings.mdroots) == 'table', 'settings.mdroots=' .. type(c.settings.mdroots))
+vim.wait(2000, function() return sent_settings ~= nil end, 20)
+local sent = sent_settings and sent_settings.mdroots
+check('settings block sent', type(sent) == 'table', 'sent settings.mdroots=' .. type(sent))
 check('position encoding utf-8', c.offset_encoding == 'utf-8', c.offset_encoding)
 
 -- 2. Buffer-local setup from plugin/mdroots.lua.

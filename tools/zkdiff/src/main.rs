@@ -52,7 +52,7 @@ fn run() -> Result<(), String> {
         vault.display(),
         zk.notes.len(),
         zk.rows.len(),
-        zk.orphans,
+        zk.orphan_rows.len(),
         store.files().count(),
         md.len()
     );

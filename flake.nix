@@ -109,10 +109,9 @@
         {
           inherit mdroots;
           mdroots-debug = mdroots.overrideAttrs (
-            newAttrs: oldAttrs: {
+            _: oldAttrs: {
               pname = oldAttrs.pname + "-debug";
               cargoBuildType = "debug";
-              cargoCheckType = newAttrs.cargoBuildType;
               dontStrip = true;
             }
           );

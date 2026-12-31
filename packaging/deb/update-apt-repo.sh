@@ -99,7 +99,7 @@ Suites: stable
 Components: main
 Signed-By: /usr/share/keyrings/martintrojer.gpg
 EOT
-sudo apt update &amp;&amp; sudo apt install vtmux</code></pre>
+sudo apt update &amp;&amp; sudo apt install &lt;package&gt;</code></pre>
 </body>
 </html>
 EOF

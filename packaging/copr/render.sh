@@ -41,11 +41,9 @@ License:        ${rpm_license}
 URL:            https://github.com/${PKG_REPO}
 ExclusiveArch:  x86_64 aarch64
 EOF
-  if [ -n "${PKG_RPM_REQUIRES:-}" ]; then
-    for req in $PKG_RPM_REQUIRES; do
-      printf 'Requires:       %s\n' "$req"
-    done
-  fi
+  for req in ${PKG_RPM_REQUIRES:-}; do
+    printf 'Requires:       %s\n' "$req"
+  done
   cat <<EOF
 
 Source0:        https://github.com/${PKG_REPO}/releases/download/%{upstream_tag}/${PKG_NAME}-%{upstream_tag}-x86_64-unknown-linux-gnu.tar.gz
