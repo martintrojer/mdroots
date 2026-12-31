@@ -151,8 +151,14 @@ pub(crate) fn run(c: &Ctx, req: Request) -> Result<Value, Fail> {
     let ws = c.ws;
     let root = ws.root().path;
     // A path that does not exist has `.` and `..` folded lexically, so
-    // `root/../x` does not pass for a path under the root.
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| fold_dots(p));
+    // `root/../x` does not pass for a path under the root, and then its
+    // existing ancestors resolved, so a symlink to the root does.
+    let canon = |p: &Path| {
+        std::fs::canonicalize(p).unwrap_or_else(|_| {
+            let folded = fold_dots(p);
+            ws.fs().canonicalize(&folded).unwrap_or(folded)
+        })
+    };
     for (field, paths) in [("paths", &mut q.paths), ("exclude", &mut q.exclude)] {
         for p in paths.iter_mut() {
             *p = canon(p);

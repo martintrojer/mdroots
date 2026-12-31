@@ -2847,6 +2847,24 @@ fn query_paths_and_exclude_fold_dot_dot_before_the_root_check() {
     c.shutdown().unwrap();
 }
 
+/// A missing destination reached through a symlink to the root is under it.
+#[cfg(unix)]
+#[test]
+fn query_paths_and_exclude_accept_a_missing_path_through_a_symlink() {
+    let v = query_vault();
+    let mut c = session(&v, UTF8, &["a.md"]);
+    let uri = v.uri("a.md");
+    let tmp = tempfile::tempdir().unwrap();
+    let alias = tmp.path().join("alias");
+    std::os::unix::fs::symlink(&v.dir, &alias).unwrap();
+    let gone = format!("file://{}/gone.md", alias.display());
+    let r = found(&mut c, &uri, json!({ "paths": [&gone] }));
+    assert!(r.is_empty(), "{r:?}");
+    let r = found(&mut c, &uri, json!({ "tag": ["y"], "exclude": [gone] }));
+    assert_eq!(names(&r), ["c.md"]);
+    c.shutdown().unwrap();
+}
+
 // ---- documentHighlight, inlayHint, tags ----
 
 /// Notes for the small requests: `[[alpha]]` has the title "Alpha Note",
