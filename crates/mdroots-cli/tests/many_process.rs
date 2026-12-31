@@ -83,6 +83,7 @@ impl Env {
 struct Opened {
     role: String,
     files: usize,
+    db: PathBuf,
 }
 
 impl Opened {
@@ -104,6 +105,7 @@ impl Opened {
         Opened {
             role: field("role: "),
             files: field("files: ").parse().unwrap(),
+            db: PathBuf::from(field("db: ")),
         }
     }
 }
@@ -408,7 +410,7 @@ fn fixture_15_corrupt_db_is_rebuilt_under_three_processes() {
     let first: Vec<Child> = (0..3).map(|_| env.spawn_open(60_000)).collect();
     let old = {
         let mut c = env.spawn_open(0);
-        let o = read_opened_db(&mut c);
+        let o = read_opened(&mut c).db;
         c.wait().unwrap();
         o
     };
@@ -488,14 +490,4 @@ fn fixture_15_corrupt_db_is_rebuilt_under_three_processes() {
     assert!(skipped.is_empty(), "{skipped:?}");
     assert!(deleted.contains(&old.display().to_string()), "{deleted:?}");
     assert!(!old.exists() && new.exists());
-}
-
-/// A held child's `db:` line (its third).
-fn read_opened_db(child: &mut Child) -> PathBuf {
-    let mut r = BufReader::new(child.stdout.take().unwrap());
-    let mut s = String::new();
-    for _ in 0..3 {
-        assert!(r.read_line(&mut s).unwrap() > 0, "early EOF: {s:?}");
-    }
-    PathBuf::from(s.lines().find_map(|l| l.strip_prefix("db: ")).unwrap())
 }

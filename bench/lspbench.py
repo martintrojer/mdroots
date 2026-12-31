@@ -28,7 +28,7 @@ items, the others any item. Other statuses: `error:<message>`, `timeout`
 `skipped` (--skip). The run ends with a clean `shutdown` and `exit`, so
 servers that persist state on exit (mdroots) do so.
 """
-import argparse, json, os, queue, re, shlex, subprocess, sys, tempfile, threading, time
+import argparse, json, os, pathlib, queue, re, shlex, subprocess, sys, tempfile, threading, time
 
 METHODS = {  # short name -> (LSP method, capability key)
     'definition': ('textDocument/definition', 'definitionProvider'),
@@ -126,12 +126,13 @@ def wait(i, timeout):
         if 'method' in m and 'id' in m:
             write({'jsonrpc': '2.0', 'id': m['id'], 'result': None})
 
-uri = 'file://' + os.path.join(root, a.doc)
+uri = pathlib.Path(root, a.doc).as_uri()  # percent-encoded, as servers publish it
+root_uri = pathlib.Path(root).as_uri()
 text = open(os.path.join(root, a.doc)).read()
 broken_line = next((i for i, l in enumerate(text.splitlines()) if '[[missing-probe]]' in l), -1)
 init = wait(send('initialize', {
-    'processId': os.getpid(), 'rootUri': 'file://' + root, 'rootPath': root,
-    'workspaceFolders': [{'uri': 'file://' + root, 'name': os.path.basename(root)}],
+    'processId': os.getpid(), 'rootUri': root_uri, 'rootPath': root,
+    'workspaceFolders': [{'uri': root_uri, 'name': os.path.basename(root)}],
     'capabilities': {'textDocument': {'definition': {'linkSupport': True},
                                       'completion': {'completionItem': {'snippetSupport': True}},
                                       'documentSymbol': {'hierarchicalDocumentSymbolSupport': True},

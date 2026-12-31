@@ -51,7 +51,6 @@ fn data(notes: &[&str], rows: Vec<ZkRow>) -> ZkData {
     ZkData {
         notes: notes.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>(),
         rows,
-        orphans: 0,
         orphan_rows: vec![],
     }
 }
@@ -379,7 +378,14 @@ fn images_without_zk_rows_are_counted_apart() {
         r.to_json(&z, serde_json::Value::Null)["counts"]["image-not-in-zk"],
         2
     );
-    assert!(r.table("t", 0).contains("image-not-in-zk"));
+    // `--examples 0`: the counts alone.
+    let t = r.table("t", 0);
+    assert!(
+        t.lines()
+            .any(|l| l.split_whitespace().eq(["image-not-in-zk", "2"])),
+        "{t}"
+    );
+    assert!(!t.contains("examples:"), "{t}");
 }
 
 /// tests/corpus/zk-min: zk resolves extensionless markdown links `a`/`b`
@@ -431,7 +437,6 @@ fn json_lists_orphan_rows_and_meta() {
         href: "references/gone".into(),
         target: Some("references/gone.md".into()),
     }];
-    z.orphans = 1;
     let r = diff(&z, &[]);
     let j = r.to_json(&z, serde_json::json!({ "vault": "/v" }));
     assert_eq!(j["orphan_count"], 1);

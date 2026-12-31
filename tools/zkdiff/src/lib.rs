@@ -44,8 +44,6 @@ pub struct ZkData {
     pub rows: Vec<ZkRow>,
     /// Link rows whose source note no longer exists (zk does not enable
     /// SQLite foreign keys, so `ON DELETE CASCADE` never ran); not compared.
-    pub orphans: usize,
-    /// Those rows: (links.id, source_id, href, target path if any).
     pub orphan_rows: Vec<OrphanRow>,
 }
 
@@ -250,7 +248,7 @@ impl Report {
         json!({
             "meta": meta,
             "counts": counts,
-            "orphan_count": zk.orphans,
+            "orphan_count": zk.orphan_rows.len(),
             "orphans": orphans,
             "outcomes": outcomes,
         })
@@ -314,7 +312,6 @@ pub fn load_zk(vault: &Path) -> rusqlite::Result<ZkData> {
     Ok(ZkData {
         notes,
         rows,
-        orphans: orphan_rows.len(),
         orphan_rows,
     })
 }

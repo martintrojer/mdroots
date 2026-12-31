@@ -157,21 +157,18 @@ vim.api.nvim_create_autocmd('LspAttach', {
       vim.lsp.buf.workspace_symbol(vim.fn.input('notes> '))
     end, 'search notes')
 
-    -- Backlinks to the current note (not just the heading under the cursor),
-    -- into the location list.
-    map('<leader>nb', function()
-      local pos = vim.lsp.util.make_position_params(0, client.offset_encoding).position
-      client:exec_cmd({
-        command = 'mdroots.backlinks',
-        arguments = { vim.uri_from_bufnr(buf), pos },
-      }, { bufnr = buf }, backlinks_to_loclist)
-    end, 'backlinks of this note')
-
     local function run(command, extra, handler)
       local args = { vim.uri_from_bufnr(buf) }
       vim.list_extend(args, extra or {})
       client:exec_cmd({ command = command, arguments = args }, { bufnr = buf }, handler)
     end
+
+    -- Backlinks to the current note (not just the heading under the cursor),
+    -- into the location list.
+    map('<leader>nb', function()
+      local pos = vim.lsp.util.make_position_params(0, client.offset_encoding).position
+      run('mdroots.backlinks', { pos }, backlinks_to_loclist)
+    end, 'backlinks of this note')
 
     -- Whole-notebook lists into the quickfix list, in the server's order.
     map('<leader>no', function()

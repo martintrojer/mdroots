@@ -10,9 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
-
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use mdroots::query::{NoteQuery, TagExpr, day_range, format_rfc3339, parse_date, parse_sort};
 use mdroots::syntax::PositionEncoding;
@@ -126,10 +124,12 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<Outcome, Error> {
     if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
-        println!("mdroots {}", env!("CARGO_PKG_VERSION"));
+        print_out(concat!("mdroots ", env!("CARGO_PKG_VERSION"), "\n"))?;
         return Ok(Outcome::Ok);
     }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    // Not past `--`: what follows it is a query, not an option.
+    let mut before_dashes = args.iter().take_while(|a| *a != "--");
+    if before_dashes.any(|a| a == "--help" || a == "-h") {
         return Ok(Outcome::Usage);
     }
     let Some((cmd, rest)) = args.split_first() else {
@@ -303,6 +303,21 @@ fn is_flag(a: &str) -> bool {
     a.starts_with('-') && a != "-"
 }
 
+/// Write a command's output to stdout and flush it. A closed pipe
+/// (`| head -1`) is not an error; any other failure (a full disk) is.
+fn print_out(s: &str) -> Result<(), Error> {
+    write_out(&mut std::io::stdout().lock(), s)
+}
+
+fn write_out(w: &mut impl Write, s: &str) -> Result<(), Error> {
+    match w.write_all(s.as_bytes()).and_then(|()| w.flush()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(Error::new(ErrorKind::Io, format!("stdout: {e}")))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Prints paths relative to the canonical cwd when under it.
 struct Out {
     cwd: PathBuf,
@@ -381,10 +396,8 @@ fn check(out: &Out, args: &[String]) -> Result<Outcome, Error> {
         }
     }
     let mut counts = [0usize; 4];
-    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut s = String::new();
     for (f, diags) in &files {
-        let mut diags: Vec<_> = diags.iter().collect();
-        diags.sort_by_key(|(l, c, _)| (*l, *c));
         for (line, col, d) in diags {
             let i = match d.severity {
                 Severity::Error => 0,
@@ -393,19 +406,17 @@ fn check(out: &Out, args: &[String]) -> Result<Outcome, Error> {
                 Severity::Hint => 3,
             };
             counts[i] += 1;
-            let _ = writeln!(
-                stdout,
-                "{}:{}:{}: {}: {}",
+            s.push_str(&format!(
+                "{}:{}:{}: {}: {}\n",
                 out.show(f),
                 line + 1,
                 col + 1,
                 names::severity(d.severity),
                 d.message
-            );
+            ));
         }
     }
-    let _ = stdout.flush();
-    drop(stdout);
+    print_out(&s)?;
     if !quiet {
         let [e, w, i, h] = counts;
         eprintln!(
@@ -436,25 +447,27 @@ fn roots(path: &str) -> Result<Outcome, Error> {
     let ws = Workspace::open_for(Path::new(path), options())?;
     let r = ws.root();
     // Absolute: the root is usually an ancestor of the cwd.
-    println!("root: {}", r.path.display());
-    println!("mode: {}", names::mode(r.mode));
-    println!("why: {}", r.reason);
-    println!("files: {}", ws.files().len());
+    let mut s = format!("root: {}\n", r.path.display());
+    s.push_str(&format!("mode: {}\n", names::mode(r.mode)));
+    s.push_str(&format!("why: {}\n", r.reason));
+    s.push_str(&format!("files: {}\n", ws.files().len()));
     match ws.cache() {
-        Some(db) => println!("cache: {}", db.display()),
-        None => println!("cache: memory"),
+        Some(db) => s.push_str(&format!("cache: {}\n", db.display())),
+        None => s.push_str("cache: memory\n"),
     }
     let role = match ws.role() {
         None => "none",
         r => role_name(r),
     };
-    println!("role: {role}");
+    s.push_str(&format!("role: {role}\n"));
     for n in &r.nested_roots {
-        println!("nested: {}", n.display());
+        s.push_str(&format!("nested: {}\n", n.display()));
     }
-    for s in ws.settings() {
-        println!("{}: {} ({})", s.name, s.value, names::source(&s.source));
+    for set in ws.settings() {
+        let source = names::source(&set.source);
+        s.push_str(&format!("{}: {} ({source})\n", set.name, set.value));
     }
+    print_out(&s)?;
     Ok(Outcome::Ok)
 }
 
@@ -462,11 +475,13 @@ fn resolve(out: &Out, from: &str, link: &str) -> Result<Outcome, Error> {
     let from = Path::new(from);
     let ws = Workspace::open_for(from, options())?;
     let r = ws.resolve(from, link)?;
+    let mut s = String::new();
     for t in &r.targets {
-        println!("{}", out.show(t));
+        s.push_str(&format!("{}\n", out.show(t)));
     }
-    println!("step: {}", names::step(r.step));
-    println!("status: {}", names::status(r.status));
+    s.push_str(&format!("step: {}\n", names::step(r.step)));
+    s.push_str(&format!("status: {}\n", names::status(r.status)));
+    print_out(&s)?;
     Ok(if r.targets.is_empty() {
         Outcome::Fail
     } else {
@@ -479,9 +494,12 @@ fn resolve(out: &Out, from: &str, link: &str) -> Result<Outcome, Error> {
 fn backlinks(out: &Out, note: &str) -> Result<Outcome, Error> {
     let note = canonical(Path::new(note))?;
     let ws = Workspace::open_for(&note, options())?;
+    let mut s = String::new();
     for b in ws.backlinks(&note)?.into_iter().filter(|b| b.from != note) {
-        println!("{}:{}: {}", out.show(&b.from), b.line + 1, b.from_title);
+        let from = out.show(&b.from);
+        s.push_str(&format!("{from}:{}: {}\n", b.line + 1, b.from_title));
     }
+    print_out(&s)?;
     Ok(Outcome::Ok)
 }
 
@@ -520,20 +538,15 @@ fn search(out: &Out, query: &str, path: &str, paths_only: bool) -> Result<Outcom
         false => Workspace::open_for(&p, options())?,
     };
     let hits = ws.full_text(query, SEARCH_LIMIT, &Cancel::new())?;
-    let mut stdout = std::io::stdout().lock();
+    let mut s = String::new();
     for h in &hits {
-        if paths_only {
-            let _ = writeln!(stdout, "{}", out.show(&h.path));
-            continue;
+        let path = out.show(&h.path);
+        match paths_only {
+            true => s.push_str(&format!("{path}\n")),
+            false => s.push_str(&format!("{path}:{}: {}\n", h.line + 1, h.snippet)),
         }
-        let _ = writeln!(
-            stdout,
-            "{}:{}: {}",
-            out.show(&h.path),
-            h.line + 1,
-            h.snippet
-        );
     }
+    print_out(&s)?;
     Ok(match hits.is_empty() {
         true => Outcome::Fail,
         false => Outcome::Ok,
@@ -573,7 +586,6 @@ fn notebook_for(paths: &[PathBuf]) -> Result<(Workspace, Vec<PathBuf>), Error> {
 }
 
 /// Output of `notes --format`.
-#[derive(Clone, Copy, PartialEq)]
 enum Format {
     Path,
     Tsv,
@@ -600,11 +612,7 @@ fn notes(out: &Out, args: &[String]) -> Result<Outcome, Error> {
         // Every flag but the booleans takes the next argument.
         // One of this command's flags where the value belongs is a missing
         // value (`-t --orphan`); other dashes are values (`-t -draft`).
-        let mut value = || {
-            it.next()
-                .filter(|v| !NOTES_FLAGS.contains(&v.as_str()))
-                .ok_or(())
-        };
+        let mut value = || it.next().filter(|v| !NOTES_FLAGS.contains(&v.as_str()));
         let date = |v: &str| parse_date(v, now).map_err(|e| bad(flag, e));
         let day = |v: &str| day_range(v, now).map_err(|e| bad(flag, e));
         match flag {
@@ -612,11 +620,8 @@ fn notes(out: &Out, args: &[String]) -> Result<Outcome, Error> {
             "--orphan" => q.orphan = true,
             "--missing-backlink" => q.missing_backlink = true,
             "-0" | "--delimiter0" => nul = true,
-            "-t" | "--tag" | "-m" | "--match" | "-x" | "--exclude" | "--created" | "--modified"
-            | "--created-after" | "--created-before" | "--modified-after" | "--modified-before"
-            | "-l" | "--link-to" | "-L" | "--linked-by" | "--related" | "-s" | "--sort" | "-n"
-            | "--limit" | "-f" | "--format" => {
-                let Ok(v) = value() else {
+            f if NOTES_FLAGS.contains(&f) => {
+                let Some(v) = value() else {
                     return Ok(Outcome::Usage);
                 };
                 match flag {
@@ -719,7 +724,7 @@ fn notes(out: &Out, args: &[String]) -> Result<Outcome, Error> {
             }
         }
     }
-    let _ = std::io::stdout().lock().write_all(s.as_bytes());
+    print_out(&s)?;
     Ok(Outcome::Ok)
 }
 
@@ -766,7 +771,7 @@ fn tags(args: &[String]) -> Result<Outcome, Error> {
             s.push_str(&format!("{}\t{n}\n", tsv_escape(t)));
         }
     }
-    let _ = std::io::stdout().lock().write_all(s.as_bytes());
+    print_out(&s)?;
     Ok(Outcome::Ok)
 }
 
@@ -818,4 +823,29 @@ fn json_str(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Failing(std::io::ErrorKind);
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.0.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_a_closed_pipe_is_a_silent_write_failure() {
+        use std::io::ErrorKind as K;
+        assert!(write_out(&mut Failing(K::BrokenPipe), "x").is_ok());
+        let e = write_out(&mut Failing(K::StorageFull), "x").unwrap_err();
+        assert!(e.message().starts_with("stdout: "), "{}", e.message());
+    }
 }

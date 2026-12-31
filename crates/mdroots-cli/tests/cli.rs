@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use tempfile::TempDir;
 
@@ -529,31 +529,13 @@ fn backlinks_lists_linking_notes() {
     assert_eq!((r.code, r.stdout.as_str()), (0, ""));
 }
 
-/// Run `mdroots args` in the vault with `MDROOTS_CACHE_DIR` at
-/// `<tmp>/search-cache`.
-fn run_search(v: &Vault, args: &[&str]) -> Run {
-    let out = Command::new(env!("CARGO_BIN_EXE_mdroots"))
-        .args(args)
-        .current_dir(v.dir())
-        .env("MDROOTS_CACHE_DIR", v.canon.join("search-cache"))
-        .env("XDG_CACHE_HOME", v.canon.join("cache"))
-        .env("HOME", v.canon.join("cache"))
-        .output()
-        .unwrap();
-    Run {
-        code: out.status.code().unwrap(),
-        stdout: v.redact(&String::from_utf8(out.stdout).unwrap()),
-        stderr: v.redact(&String::from_utf8(out.stderr).unwrap()),
-    }
-}
-
 #[test]
 fn search_a_file_searches_its_root_through_the_db() {
     let v = Vault::corpus("zk-min");
-    let r = run_search(&v, &["search", "note", "a.md"]);
+    let r = run_cached(&v, &v.dir(), &["search", "note", "a.md"]);
     assert_eq!(r.code, 0, "{}", r.stderr);
     insta::assert_snapshot!("search_zk_min", r.stdout);
-    let dbs: Vec<_> = fs::read_dir(v.canon.join("search-cache/roots"))
+    let dbs: Vec<_> = fs::read_dir(v.canon.join("cache-dir/roots"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|n| n.ends_with(".v3.db"))
@@ -572,13 +554,13 @@ fn search_a_directory_finds_the_same_notes() {
         v.sort();
         v
     };
-    let file = run_search(&v, &["search", "note", "a.md"]);
-    let dir = run_search(&v, &["search", "note"]);
+    let file = run_cached(&v, &v.dir(), &["search", "note", "a.md"]);
+    let dir = run_cached(&v, &v.dir(), &["search", "note"]);
     assert_eq!(dir.code, 0, "{}", dir.stderr);
     assert_eq!(names(&dir.stdout), names(&file.stdout));
     // After `--` a query may start with `-` (a term of no letters or
     // digits, here dropped).
-    let r = run_search(&v, &["search", "--", "- emoji", "."]);
+    let r = run_cached(&v, &v.dir(), &["search", "--", "- emoji", "."]);
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert_eq!(names(&r.stdout), ["README.md", "emoji.md"]);
 }
@@ -591,12 +573,73 @@ fn search_without_hits_exits_1() {
         &["search", "nothingmatchesthis"],
         &["search", "--", "-"],
     ] {
-        let r = run_search(&v, args);
+        let r = run_cached(&v, &v.dir(), args);
         assert_eq!(
             (r.code, r.stdout.as_str()),
             (1, ""),
             "{args:?}: {}",
             r.stderr
+        );
+    }
+}
+
+#[test]
+fn help_flags_after_the_end_of_options_are_a_query() {
+    let v = Vault::corpus("zk-min");
+    for query in ["-h", "--help"] {
+        let r = run_cached(&v, &v.dir(), &["search", "--", query]);
+        assert!(matches!(r.code, 0 | 1), "{query}: {}", r.stderr);
+        assert_eq!(r.stderr, "", "{query}");
+    }
+}
+
+/// `mdroots args` in the vault writing to `stdout`: (exit code, stderr).
+fn run_to(v: &Vault, args: &[&str], stdout: impl Into<Stdio>) -> (Option<i32>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_mdroots"))
+        .args(args)
+        .current_dir(v.dir())
+        .env("MDROOTS_CACHE_DIR", v.canon.join("cache-dir"))
+        .env("XDG_CACHE_HOME", v.canon.join("cache"))
+        .env("HOME", v.canon.join("cache"))
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    (out.status.code(), String::from_utf8(out.stderr).unwrap())
+}
+
+#[test]
+fn a_closed_stdout_pipe_is_not_a_panic() {
+    let v = Vault::corpus("zk-min");
+    for args in [
+        &["--version"][..],
+        &["roots", "a.md"],
+        &["resolve", "a.md", "[[b]]"],
+        &["backlinks", "a.md"],
+        &["search", "note"],
+        &["notes"],
+        &["tags"],
+    ] {
+        let (read, write) = std::io::pipe().unwrap();
+        drop(read);
+        let (code, stderr) = run_to(&v, args, write);
+        assert_eq!((code, stderr.as_str()), (Some(0), ""), "{args:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_on_stdout_is_an_error() {
+    let v = Vault::corpus("zk-min");
+    for args in [&["notes"][..], &["search", "note"], &["roots", "a.md"]] {
+        let full = fs::File::options().write(true).open("/dev/full").unwrap();
+        let (code, stderr) = run_to(&v, args, full);
+        assert_eq!(code, Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.starts_with("mdroots: stdout: "),
+            "{args:?}: {stderr}"
         );
     }
 }
@@ -910,7 +953,7 @@ fn notes_and_tags_exit_0_without_results_and_2_on_usage_errors() {
 }
 
 #[test]
-fn notes_graph_filters_on_a_lazy_root_are_an_error() {
+fn notes_graph_filters_work_in_an_unmarked_dir() {
     // A directory without a marker or VCS: `open_dir` falls back to
     // `open_at`, which indexes it all, so graph filters still work there.
     // A lazy root only comes from discovery on a big or slow tree, which a

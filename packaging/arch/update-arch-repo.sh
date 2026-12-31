@@ -46,10 +46,10 @@ sign_file() {
   fi
 }
 
-# Copy incoming packages into their arch directory, replacing any older build
-# of the same pkgname so the repo stays lean.
-for pkg_file in "$@"; do
-  meta=$(python3 - "$pkg_file" <<'PY'
+# pkginfo <pkg> <key>...: the first value of each key in the package's
+# .PKGINFO, space-separated; fails on a missing key.
+pkginfo() {
+  python3 - "$@" <<'PY'
 import io, subprocess, sys, tarfile
 raw = subprocess.check_output(["zstd", "-dc", sys.argv[1]])
 with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
@@ -58,27 +58,22 @@ vals = {}
 for line in data.splitlines():
     if " = " in line:
         k, v = line.split(" = ", 1)
-        vals.setdefault(k.strip(), []).append(v.strip())
-print(vals["pkgname"][0], vals["arch"][0])
+        vals.setdefault(k.strip(), v.strip())
+print(*(vals[k] for k in sys.argv[2:]))
 PY
-  )
+}
+
+# Copy incoming packages into their arch directory, replacing any older build
+# of the same pkgname so the repo stays lean.
+for pkg_file in "$@"; do
+  meta=$(pkginfo "$pkg_file" pkgname arch)
   read -r pkgname pkgarch <<<"$meta"
   dest_dir="$repo_dir/$pkgarch"
   mkdir -p "$dest_dir"
   # Remove older versions of the same package in this arch dir.
   for existing in "$dest_dir"/"${pkgname}"-*.pkg.tar.zst; do
     [ -f "$existing" ] || continue
-    ex_name=$(python3 - "$existing" <<'PY'
-import io, subprocess, sys, tarfile
-raw = subprocess.check_output(["zstd", "-dc", sys.argv[1]])
-with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
-    data = tf.extractfile(".PKGINFO").read().decode("utf-8")
-for line in data.splitlines():
-    if line.startswith("pkgname = "):
-        print(line.split(" = ", 1)[1].strip())
-        break
-PY
-    )
+    ex_name=$(pkginfo "$existing" pkgname)
     if [ "$ex_name" = "$pkgname" ]; then
       rm -f "$existing" "${existing}.sig"
     fi
@@ -226,7 +221,7 @@ cat &lt;&lt;'EOT' | sudo tee -a /etc/pacman.conf &gt;/dev/null
 [martintrojer]
 Server = ${site_url}/\$arch
 EOT
-sudo pacman -Syu vtmux</code></pre>
+sudo pacman -Syu &lt;package&gt;</code></pre>
 </body>
 </html>
 EOF
