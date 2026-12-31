@@ -3,29 +3,92 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mdroots_core::fs::clean_path;
+use mdroots_core::memstore::counts;
 use mdroots_core::walk::is_hidden_or_temp as is_temp;
 pub(crate) use mdroots_core::walk::is_note;
 use mdroots_core::{Cancel, Diagnostic, Error, ErrorKind, FileSystem, MemStore};
 use mdroots_resolve::ResolveStep;
 use mdroots_resolve::dialect::{Setting, explain};
 use mdroots_resolve::ladder::{LinkStatus, outside_rel};
+use mdroots_resolve::normalize::{normalize, percent_decode};
 use mdroots_roots::discover::{DiscoverOptions, Enumerator, discover};
 use mdroots_roots::probe::Probe;
 use mdroots_roots::registry::{DiscoverLock, Registry};
 use mdroots_roots::{MemRegistry, RootMode};
-use mdroots_syntax::{Context, Dialect, Document, Link, LinkKind, PositionEncoding, parse};
+use mdroots_syntax::{
+    Confidence, Context, Dialect, Document, Link, LinkKind, ParseOptions, PositionEncoding, parse,
+    parse_bytes,
+};
 
 use crate::indexing::{self, CacheCtx, IndexState, Listing};
+use crate::rename::link_path;
 use crate::watch;
 
 /// Most entries a lazy working set takes from the opened file's directory.
 const WORKING_SET_CAP: usize = 2_000;
+
+/// The canonical path of `path`, which must be a file.
+fn checked_file(fs: &dyn FileSystem, path: &Path) -> Result<PathBuf, Error> {
+    let file = fs.canonicalize(path)?;
+    if !fs.stat(&file)?.is_file {
+        return Err(Error::new(
+            ErrorKind::Io,
+            format!("not a file: {}", file.display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// The directories of the relative links in `file` that climb (`..`), for
+/// [`DiscoverOptions::link_dirs`] (docs/specs/roots.md §2 step 2; other
+/// relative links stay below the file's own directory). Empty when the file
+/// is unreadable or binary.
+fn link_dirs(fs: &dyn FileSystem, file: &Path) -> Vec<PathBuf> {
+    let Some(dir) = file.parent() else {
+        return Vec::new();
+    };
+    let opts = ParseOptions::new(Dialect::detect_from_path(file));
+    let Some(doc) = fs
+        .read(file)
+        .ok()
+        .and_then(|(bytes, _)| parse_bytes(&bytes, &opts))
+    else {
+        return Vec::new();
+    };
+    doc.links()
+        .filter(|l| l.confidence == Confidence::Explicit && counts(l))
+        .filter_map(|l| {
+            let n = normalize(l, true);
+            if n.rooted || n.home || n.id_ref || n.is_external() {
+                return None;
+            }
+            let target = PathBuf::from(percent_decode(link_path(l)));
+            if !target.components().any(|c| c == Component::ParentDir) {
+                return None;
+            }
+            let target = clean_path(&dir.join(target));
+            match fs.stat(&target).is_ok_and(|m| m.is_dir) {
+                true => Some(target),
+                false => target.parent().map(Path::to_path_buf),
+            }
+        })
+        .collect()
+}
+
+/// The text after the first `#` of the link's target as written.
+pub(crate) fn raw_anchor(l: &Link) -> Option<&str> {
+    l.target()
+        .raw()
+        .split_once('#')
+        .map(|(_, a)| a)
+        .filter(|a| !a.is_empty())
+}
 
 /// Where a workspace keeps its index.
 #[non_exhaustive]
@@ -372,15 +435,8 @@ impl Workspace {
         let (fs, probe) = opts.io()?;
         let cancel = &opts.cancel;
         cancel.check()?;
-        let file = fs.canonicalize(path)?;
-        let meta = fs.stat(&file)?;
-        if !meta.is_file {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!("not a file: {}", file.display()),
-            ));
-        }
-        let dopts = DiscoverOptions {
+        let file = checked_file(&*fs, path)?;
+        let mut dopts = DiscoverOptions {
             workspace_folders: opts.workspace_folders.clone(),
             now_ms: now_ms(),
             ..Default::default()
@@ -391,6 +447,11 @@ impl Workspace {
             Some(c) => {
                 let _lock = DiscoverLock::acquire(&c.dir)?;
                 let mut reg = c.registry();
+                // A registered root is taken as recorded: don't read the
+                // note for links then (a peer re-reads only changed files).
+                if reg.lookup(&file).is_none() {
+                    dopts.link_dirs = link_dirs(&*fs, &file);
+                }
                 let d = discover(&*probe, &mut *reg, &*enumerator, &file, &dopts, cancel);
                 let id = d.root.as_deref().and_then(|r| {
                     reg.lookup(r)
@@ -401,6 +462,7 @@ impl Workspace {
             }
             None => {
                 let mut reg = MemRegistry::new();
+                dopts.link_dirs = link_dirs(&*fs, &file);
                 let d = discover(&*probe, &mut reg, &*enumerator, &file, &dopts, cancel);
                 (d, None)
             }
@@ -508,13 +570,7 @@ impl Workspace {
     pub fn open_single(path: &Path, opts: Options) -> Result<Workspace, Error> {
         let (fs, probe) = opts.io()?;
         opts.cancel.check()?;
-        let file = fs.canonicalize(path)?;
-        if !fs.stat(&file)?.is_file {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!("not a file: {}", file.display()),
-            ));
-        }
+        let file = checked_file(&*fs, path)?;
         let parent = file.parent().map(Path::to_path_buf).unwrap_or_default();
         let name = file
             .file_name()
@@ -551,7 +607,7 @@ impl Workspace {
     }
 
     /// Index the directory `root` as a root, without discovery. Always in
-    /// memory (M4 caches discovered roots only).
+    /// memory: only discovered roots are cached.
     pub fn open_at(root: &Path, opts: Options) -> Result<Workspace, Error> {
         let (fs, probe) = opts.io()?;
         let root = fs.canonicalize(root)?;
@@ -727,30 +783,27 @@ impl Workspace {
         // Lock order: index, overlays, store; the index is held until the
         // new store is in place, so point refreshes cannot interleave.
         let mut index = self.index();
-        let mut store = {
-            match index.as_mut() {
-                Some(ix) => {
-                    ix.revalidate(now_ms())?;
-                    let current: Vec<String> = self.store().files().map(str::to_owned).collect();
-                    let found =
-                        indexing::sync(&io, ix, &i.listing, &i.opened, None, &current, cancel)?;
-                    MemStore::from_contents(i.fs.clone(), root.to_path_buf(), found, cancel)?
-                }
-                None => {
-                    let mut files = i
-                        .listing
-                        .list(&io, &i.opened, cancel)
-                        .unwrap_or_else(|| self.store().files().map(str::to_owned).collect());
-                    cancel.check()?;
-                    let force: Vec<String> = match i.opened.is_empty() {
-                        true => Vec::new(),
-                        false => {
-                            files.push(i.opened.clone());
-                            vec![i.opened.clone()]
-                        }
-                    };
-                    MemStore::open_files(i.fs.clone(), root.to_path_buf(), files, &force, cancel)?
-                }
+        let mut store = match index.as_mut() {
+            Some(ix) => {
+                ix.revalidate(now_ms())?;
+                let current: Vec<String> = self.store().files().map(str::to_owned).collect();
+                let found = indexing::sync(&io, ix, &i.listing, &i.opened, None, &current, cancel)?;
+                MemStore::from_contents(i.fs.clone(), root.to_path_buf(), found, cancel)?
+            }
+            None => {
+                let mut files = i
+                    .listing
+                    .list(&io, &i.opened, cancel)
+                    .unwrap_or_else(|| self.store().files().map(str::to_owned).collect());
+                cancel.check()?;
+                let force: Vec<String> = match i.opened.is_empty() {
+                    true => Vec::new(),
+                    false => {
+                        files.push(i.opened.clone());
+                        vec![i.opened.clone()]
+                    }
+                };
+                MemStore::open_files(i.fs.clone(), root.to_path_buf(), files, &force, cancel)?
             }
         };
         set_code_dirs(&mut store, &i.code_dirs);
@@ -1076,7 +1129,23 @@ impl Workspace {
     /// prints them.
     pub fn settings(&self) -> Vec<Setting> {
         let store = self.store();
-        explain(store.conventions(), &store.vote())
+        let mut vote = store.vote();
+        let mut out = explain(store.conventions(), &vote);
+        // Severity comes from the counts diagnostics use, not the vote's:
+        // those also count links to unindexed files on disk as resolved.
+        let lazy = self.inner.freshness == Freshness::Lazy;
+        let share = store.reporting_policy(lazy).resolved_share;
+        vote.explicit_links = share.is_some().into();
+        vote.resolved_share = share.unwrap_or(1.0) as f32;
+        let severity = explain(store.conventions(), &vote)
+            .into_iter()
+            .find(|s| s.name == "broken links");
+        if let Some(severity) = severity {
+            for row in out.iter_mut().filter(|r| r.name == severity.name) {
+                *row = severity.clone();
+            }
+        }
+        out
     }
 
     /// Resolve the first link in `link_text` (e.g. `[[note]]`), written in
@@ -1133,12 +1202,7 @@ impl Workspace {
             }
             _ => None,
         };
-        let anchor = l
-            .target()
-            .raw()
-            .split_once('#')
-            .map(|(_, a)| a.to_owned())
-            .filter(|a| !a.is_empty());
+        let anchor = raw_anchor(&l).map(str::to_owned);
         DocLink {
             line: l.target().line(),
             range: l.range,

@@ -1,27 +1,13 @@
 //! Tests for [`Workspace::same_target_links`] and [`Workspace::tag_at`], on
 //! in-memory trees.
 
+mod common;
+
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
 
-use mdroots::{NoEnumerator, Options, Workspace};
-use mdroots_core::MemFs;
-use mdroots_roots::probe::FakeProbe;
-
-fn open(files: &[(&str, &str)], at: &str) -> Workspace {
-    let mut fs = MemFs::new();
-    let mut probe = FakeProbe::new().home("/h");
-    for (path, text) in files {
-        fs = fs.with_file(path, text);
-        probe = probe.file(path, text);
-    }
-    let opts = Options::default()
-        .fs(Arc::new(fs))
-        .probe(Arc::new(probe))
-        .enumerator(Arc::new(NoEnumerator));
-    Workspace::open_for(Path::new(at), opts).unwrap()
-}
+use common::open;
+use mdroots::Workspace;
 
 const NOTE: &str = "\
 ---
@@ -36,7 +22,7 @@ Code `[[other]]` and #rust and #rust again.
 
 ## Usage
 
-Back to [the usage](#usage) and [[twin]].
+Back to [the usage](#usage) and [[twin]], [[a/twin]].
 ";
 
 fn ws() -> Workspace {
@@ -96,7 +82,7 @@ fn broken_and_external_links_group_with_nothing() {
 #[test]
 fn an_ambiguous_link_groups_by_its_best_target() {
     let r = same("[[twin]]", 0);
-    assert_eq!(texts(&r), ["[[twin]]"]);
+    assert_eq!(texts(&r), ["[[twin]]", "[[a/twin]]"]);
 }
 
 #[test]
@@ -132,7 +118,7 @@ fn tag_at_finds_body_and_frontmatter_tags_as_written() {
     assert_eq!(at("beta", 0).unwrap().0, "beta");
     let (name, r) = at("#rust", 1).unwrap();
     assert_eq!(name, "rust");
-    assert!(NOTE[r].contains("rust"));
+    assert_eq!(&NOTE[r], "#rust");
     assert!(at("First", 0).is_none());
     assert!(at("tags:", 0).is_none());
 }

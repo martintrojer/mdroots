@@ -5,43 +5,35 @@
 //! the [Sapling](https://sapling-scm.com/) project); the git repo of
 //! [git](https://git-scm.com) is a bare `.git` directory.
 
-use std::io;
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::{HookedFs, Op, both, opts, p};
 use mdroots::index::{IndexDb, SqliteRegistry};
 use mdroots::syntax::{LinkKind, PositionEncoding};
 use mdroots::{
     Cancel, DiagCode, ErrorKind, FileSystem, Freshness, IndexMode, LinkStatus, NoEnumerator,
     Options, ResolveStep, Role, RootMode, StdFs, StdProbe, Workspace, Workspaces,
 };
-use mdroots_core::{DiagnosticPolicy, FsKind, MemFs, MemStore, Meta};
+use mdroots_core::{DiagnosticPolicy, MemFs, MemStore};
 use mdroots_roots::discover::Enumerator;
 use mdroots_roots::probe::{Counting, FakeProbe, MountInfo};
 use mdroots_roots::registry::Registry;
 
-fn p(s: &str) -> PathBuf {
-    PathBuf::from(s)
-}
-
-/// A [`FileSystem`] recording every `read_dir` path and every `read` of a
+/// What [`recording`] saw: every `read_dir` path and every `read` of a
 /// note (`.md`, `.markdown`, `.org`).
-struct Recording {
-    inner: MemFs,
+#[derive(Default)]
+struct Log {
     read_dirs: Mutex<Vec<PathBuf>>,
     note_reads: Mutex<Vec<PathBuf>>,
 }
 
-impl Recording {
-    fn new(inner: MemFs) -> Arc<Self> {
-        Arc::new(Recording {
-            inner,
-            read_dirs: Mutex::default(),
-            note_reads: Mutex::default(),
-        })
-    }
+type Recording = HookedFs<Log>;
 
+impl Log {
     fn read_dirs(&self) -> Vec<PathBuf> {
         self.read_dirs.lock().unwrap().clone()
     }
@@ -52,41 +44,17 @@ impl Recording {
     }
 }
 
-impl FileSystem for Recording {
-    fn read(&self, p: &Path) -> io::Result<(Arc<[u8]>, Meta)> {
+fn recording(inner: MemFs) -> Arc<Recording> {
+    HookedFs::new(inner, Log::default(), |log, op, p| {
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or_default();
-        if ["md", "markdown", "org"].contains(&ext) {
-            self.note_reads.lock().unwrap().push(p.to_path_buf());
+        match op {
+            Op::Read if ["md", "markdown", "org"].contains(&ext) => {
+                log.note_reads.lock().unwrap().push(p.to_path_buf());
+            }
+            Op::ReadDir => log.read_dirs.lock().unwrap().push(p.to_path_buf()),
+            _ => {}
         }
-        self.inner.read(p)
-    }
-    fn stat(&self, p: &Path) -> io::Result<Meta> {
-        self.inner.stat(p)
-    }
-    fn read_dir(&self, p: &Path) -> io::Result<Vec<(String, Meta)>> {
-        self.read_dirs.lock().unwrap().push(p.to_path_buf());
-        self.inner.read_dir(p)
-    }
-    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
-        self.inner.canonicalize(p)
-    }
-    fn case_sensitive(&self, d: &Path) -> bool {
-        self.inner.case_sensitive(d)
-    }
-    fn fs_kind(&self, d: &Path) -> FsKind {
-        self.inner.fs_kind(d)
-    }
-}
-
-/// The same files in a `MemFs` and a `FakeProbe` (home `/h`).
-fn both(files: &[(&str, &str)]) -> (MemFs, FakeProbe) {
-    let mut fs = MemFs::new();
-    let mut probe = FakeProbe::new().home("/h");
-    for (path, text) in files {
-        fs = fs.with_file(path, text);
-        probe = probe.file(path, text);
-    }
-    (fs, probe)
+    })
 }
 
 /// A marker root at `/v` (`.mdroots`).
@@ -104,13 +72,6 @@ const VAULT: &[(&str, &str)] = &[
     ("/v/pic.png", "png"),
     ("/v/src/x.rs", "fn main() {}\n"),
 ];
-
-fn opts(fs: Arc<dyn FileSystem>, probe: Arc<dyn mdroots::Probe>) -> Options {
-    Options::default()
-        .fs(fs)
-        .probe(probe)
-        .enumerator(Arc::new(NoEnumerator))
-}
 
 fn vault() -> Workspace {
     let (fs, probe) = both(VAULT);
@@ -230,7 +191,7 @@ fn eden_repo(extra: &[(&str, &str)]) -> (MemFs, FakeProbe) {
 #[test]
 fn lazy_root_indexes_one_dir_listing_only() {
     let (fs, probe) = eden_repo(&[]);
-    let fs = Recording::new(fs.with_dataless("/eden/repo/docs/cloud.md"));
+    let fs = recording(fs.with_dataless("/eden/repo/docs/cloud.md"));
     let probe = Arc::new(Counting::new(probe));
     let dir = p("/eden/repo/docs");
     probe.forbid_read_dir_outside(std::slice::from_ref(&dir));
@@ -272,7 +233,7 @@ fn lazy_working_set_is_capped_at_2000_including_the_opened_file() {
     let (fs, probe) = eden_repo(&extra);
     let ws = Workspace::open_for(
         Path::new("/eden/repo/docs/n2004.md"),
-        opts(Recording::new(fs), Arc::new(Counting::new(probe))),
+        opts(recording(fs), Arc::new(Counting::new(probe))),
     )
     .unwrap();
     let files = ws.files();
@@ -312,7 +273,7 @@ impl Enumerator for FakeEnum {
 #[test]
 fn vcs_enumerated_root_indexes_the_enumerated_files() {
     let (fs, probe) = eden_repo(&[]);
-    let fs = Recording::new(fs);
+    let fs = recording(fs);
     let probe = Arc::new(Counting::new(probe));
     probe.forbid_read_dir_outside(&[]);
     let en = FakeEnum(vec!["far.md".into(), "docs/b.md".into()]);
@@ -336,7 +297,7 @@ fn vcs_enumerated_root_indexes_the_enumerated_files() {
 #[test]
 fn single_file_mode_indexes_the_file_alone() {
     let (fs, probe) = both(&[("/h/a.md", "[[b]]"), ("/h/b.md", "")]);
-    let fs = Recording::new(fs);
+    let fs = recording(fs);
     let probe = Arc::new(Counting::new(probe));
     probe.forbid_read_dir_outside(&[]);
     let ws = Workspace::open_for(Path::new("/h/a.md"), opts(fs.clone(), probe.clone())).unwrap();
@@ -939,7 +900,7 @@ fn workspace_is_shared_across_threads() {
 /// [`VAULT`] behind a [`Recording`] fs and a [`Counting`] probe.
 fn recorded_vault() -> (Arc<Recording>, Arc<Counting<FakeProbe>>) {
     let (fs, probe) = both(VAULT);
-    (Recording::new(fs), Arc::new(Counting::new(probe)))
+    (recording(fs), Arc::new(Counting::new(probe)))
 }
 
 /// Options on a temp cache dir (never the user's).
@@ -1087,7 +1048,7 @@ fn refresh_adds_files_that_appear() {
     let (fs, probe) = both(VAULT);
     // Discovery's probe sees new.md, the fs has it only later.
     let probe = probe.file("/v/new.md", "# New\n");
-    let fs = Recording::new(fs);
+    let fs = recording(fs);
     let o = opts(fs.clone(), Arc::new(probe)).cache_dir(cache.path().to_path_buf());
     let ws = Workspace::open_for(Path::new("/v/a.md"), o).unwrap();
     assert!(!ws.files().contains(&p("/v/new.md")));
@@ -1161,7 +1122,7 @@ fn memory_mode_creates_nothing_in_the_cache_dir() {
 fn lazy_root_uses_the_db_for_its_working_set() {
     let cache = tempfile::tempdir().unwrap();
     let (fs, probe) = eden_repo(&[]);
-    let fs = Recording::new(fs);
+    let fs = recording(fs);
     let probe = Arc::new(Counting::new(probe));
     let o = || opts(fs.clone(), probe.clone()).cache_dir(cache.path().to_path_buf());
     let ws = Workspace::open_for(Path::new("/eden/repo/docs/a.md"), o()).unwrap();
@@ -1191,7 +1152,7 @@ fn lazy_root_uses_the_db_for_its_working_set() {
 fn lazy_reconciler_keeps_rows_outside_its_working_set() {
     let cache = tempfile::tempdir().unwrap();
     let (fs, probe) = eden_repo(&[("/eden/repo/docs/sub/e.md", "# E\n")]);
-    let fs = Recording::new(fs);
+    let fs = recording(fs);
     let probe = probe.symlink("/eden/repo/docs/sub/.eden/root", "/eden/repo");
     let probe = Arc::new(Counting::new(probe));
     let o = || opts(fs.clone(), probe.clone()).cache_dir(cache.path().to_path_buf());
@@ -1270,4 +1231,49 @@ fn a_temp_dir_tree_is_cached_through_std_io() {
         .collect();
     in_root.sort();
     assert_eq!(in_root, [".zk", "a.md", "b.md"]);
+}
+
+#[test]
+fn settings_report_the_severity_diagnostics_publish() {
+    // Four links to files on disk but never indexed, one missing: diagnostics
+    // count 4/5 as resolving (warning); the convention vote counts none.
+    let (fs, probe) = both(&[
+        ("/v/.mdroots", ""),
+        (
+            "/v/a.md",
+            "[1](.hidden/1.md) [2](.hidden/2.md) [3](.hidden/3.md) [4](.hidden/4.md) [x](x.md)\n",
+        ),
+        ("/v/.hidden/1.md", ""),
+        ("/v/.hidden/2.md", ""),
+        ("/v/.hidden/3.md", ""),
+        ("/v/.hidden/4.md", ""),
+    ]);
+    let ws =
+        Workspace::open_for(Path::new("/v/a.md"), opts(Arc::new(fs), Arc::new(probe))).unwrap();
+    let diags = ws
+        .diagnostics(Path::new("/v/a.md"), &Cancel::new())
+        .unwrap();
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].severity, mdroots::Severity::Warning);
+    let row = ws
+        .settings()
+        .into_iter()
+        .find(|s| s.name == "broken links")
+        .unwrap();
+    assert_eq!(row.value, "warning");
+}
+
+#[test]
+fn a_loose_root_holds_the_opened_notes_relative_link_dirs() {
+    let (fs, probe) = both(&[
+        ("/h/w/left/open.md", "[t](../right/target.md)\n"),
+        ("/h/w/right/target.md", "# Target\n"),
+    ]);
+    let ws = Workspace::open_for(
+        Path::new("/h/w/left/open.md"),
+        opts(Arc::new(fs), Arc::new(probe)),
+    )
+    .unwrap();
+    assert_eq!(ws.root().path, p("/h/w"));
+    assert_eq!(ws.root().mode, RootMode::Loose);
 }

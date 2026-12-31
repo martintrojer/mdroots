@@ -15,7 +15,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use mdroots_core::{Cancel, Error, ErrorKind};
-use mdroots_index::Role;
+use mdroots_index::{IndexDb, Role};
 use unicode_normalization::char::is_combining_mark;
 
 use crate::workspace::Workspace;
@@ -38,6 +38,26 @@ pub struct Hit {
 }
 
 impl Workspace {
+    /// `query` run on the FTS index when this process reconciles it and it
+    /// is complete; `None` (also for a DB error) means scan instead. The
+    /// index guard is dropped on return, before overlays and the store are
+    /// taken (lock order: overlays, then the store).
+    fn query_fts<T, E>(
+        &self,
+        cancel: &Cancel,
+        query: impl FnOnce(&IndexDb) -> Result<T, E>,
+    ) -> Result<Option<T>, Error> {
+        let mut index = self.index();
+        Ok(match index.as_mut() {
+            Some(ix) if ix.locks.role() == Role::Reconciler => match ix.db.ensure_fts(cancel) {
+                Ok(()) if ix.db.fts_complete().unwrap_or(false) => query(&ix.db).ok(),
+                Err(e) if e.kind() == ErrorKind::Cancelled => return Err(e),
+                Ok(()) | Err(_) => None,
+            },
+            _ => None,
+        })
+    }
+
     /// Notes containing every term of `query` (plain text, split on
     /// whitespace; terms without a letter or digit are dropped; the last
     /// term also matches as a prefix), case-insensitively. At most `limit`
@@ -49,23 +69,10 @@ impl Workspace {
         if terms.0.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        // Lock order: the index guard is dropped before overlays and the
-        // store are taken (overlays, then the store).
         let overlay_count = self.overlays().len();
-        let db_hits = {
-            let mut index = self.index();
-            match index.as_mut() {
-                Some(ix) if ix.locks.role() == Role::Reconciler => match ix.db.ensure_fts(cancel) {
-                    Ok(()) if ix.db.fts_complete().unwrap_or(false) => ix
-                        .db
-                        .search(query, limit.saturating_add(overlay_count))
-                        .ok(),
-                    Err(e) if e.kind() == ErrorKind::Cancelled => return Err(e),
-                    Ok(()) | Err(_) => None,
-                },
-                _ => None,
-            }
-        };
+        let db_hits = self.query_fts(cancel, |db| {
+            db.search(query, limit.saturating_add(overlay_count))
+        })?;
         let overlays = self.overlays();
         let store = self.store();
         let mut hits = Vec::new();
@@ -130,21 +137,7 @@ impl Workspace {
         if terms.0.is_empty() {
             return Ok(BTreeSet::new());
         }
-        // Lock order: the index guard is dropped before overlays and the
-        // store are taken (overlays, then the store).
-        let db_paths = {
-            let mut index = self.index();
-            match index.as_mut() {
-                Some(ix) if ix.locks.role() == Role::Reconciler => match ix.db.ensure_fts(cancel) {
-                    Ok(()) if ix.db.fts_complete().unwrap_or(false) => {
-                        ix.db.search_paths(query, usize::MAX).ok()
-                    }
-                    Err(e) if e.kind() == ErrorKind::Cancelled => return Err(e),
-                    Ok(()) | Err(_) => None,
-                },
-                _ => None,
-            }
-        };
+        let db_paths = self.query_fts(cancel, |db| db.search_paths(query, usize::MAX))?;
         let overlays = self.overlays();
         let store = self.store();
         let mut out = BTreeSet::new();

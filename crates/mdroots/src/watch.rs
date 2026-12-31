@@ -126,15 +126,9 @@ fn next_batch(rx: &Receiver<Raw>) -> Option<Batch> {
 
 fn apply(ws: &Workspace, root: &Path, batch: Batch) {
     let cancel = Cancel::new();
-    if batch.rescan {
-        if ws.refresh(&cancel).is_ok() {
-            ws.notify_subscribers(ws.files());
-        }
-        return;
-    }
     // An event on the root itself (a backend may coalesce to the watched
     // dir) says only "something changed here": re-list the whole root.
-    if batch.paths.iter().any(|p| p == root) {
+    if batch.rescan || batch.paths.iter().any(|p| p == root) {
         if ws.refresh(&cancel).is_ok() {
             ws.notify_subscribers(ws.files());
         }

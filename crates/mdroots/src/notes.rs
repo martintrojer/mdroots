@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use mdroots_core::memstore::{counts, heading_index};
 use mdroots_core::{Error, ErrorKind, MemStore};
 use mdroots_resolve::ladder::LinkStatus;
-use mdroots_syntax::{Document, Heading, Link, LinkKind, PositionEncoding, Value};
+use mdroots_syntax::{Document, Heading, LinkKind, PositionEncoding, Value};
 
 use crate::links::{markdown_destination, needs_md_encoding, wiki_target};
-use crate::workspace::{Backlink, NoteSummary, Workspace, title, title_str};
+use crate::workspace::{Backlink, NoteSummary, Workspace, raw_anchor, title, title_str};
 
 /// What a hover or picker shows for a note.
 #[non_exhaustive]
@@ -113,25 +113,8 @@ impl Workspace {
         let mut heap: BinaryHeap<PathOrd<'_>> = BinaryHeap::with_capacity(cap);
         let has_more = if query.is_empty() {
             let total = store.len() - usize::from(store.document(&from_rel).is_some());
-            if limit > 0 {
-                for rel in store.files() {
-                    if rel == from_rel {
-                        continue;
-                    }
-                    if heap.len() < limit {
-                        heap.push(PathOrd(rel));
-                    } else {
-                        let max_rel = heap.peek().expect("limit > 0 and heap is full").0;
-                        if past_path_bound(max_rel, rel) {
-                            break;
-                        }
-                        if Path::new(rel) < Path::new(max_rel) {
-                            heap.pop();
-                            heap.push(PathOrd(rel));
-                        }
-                    }
-                }
-            }
+            let others = store.files().filter(|&rel| rel != from_rel);
+            push_smallest(&mut heap, others, limit);
             total > limit
         } else {
             let q_lower = query.to_lowercase();
@@ -185,23 +168,6 @@ impl Workspace {
             })
             .collect();
         Ok((out, has_more))
-    }
-
-    /// Top `limit` matches behind [`search_notes`](Self::search_notes) over
-    /// one read of the store: root-relative paths with their score (lower is
-    /// better: 0 exact, 1 prefix, 2 substring, 3 subsequence; then gaps),
-    /// best first, ties by `Path` order. Empty for an empty query or
-    /// `limit == 0`.
-    pub(crate) fn search_scored_top<'a>(
-        &self,
-        store: &'a MemStore,
-        query: &str,
-        limit: usize,
-    ) -> Vec<(&'a str, (u8, usize))> {
-        search_scored_top(store, query, limit)
-            .into_iter()
-            .map(|(rel, _, s)| (rel, s))
-            .collect()
     }
 
     /// Title, frontmatter and the first `max_lines` lines of the note's
@@ -387,9 +353,6 @@ impl Workspace {
                 .map(|(l, _)| l.range.clone())
                 .collect());
         }
-        if on_link {
-            return Ok(Vec::new());
-        }
         let Some(h) = heading else {
             return Ok(Vec::new());
         };
@@ -487,15 +450,6 @@ impl Workspace {
     }
 }
 
-/// The text after the first `#` of the link's target as written.
-fn raw_anchor(l: &Link) -> Option<&str> {
-    l.target()
-        .raw()
-        .split_once('#')
-        .map(|(_, a)| a)
-        .filter(|a| !a.is_empty())
-}
-
 /// `name` without a trailing note extension, in any case.
 fn strip_note_extension(name: &str) -> &str {
     let Some((stem, ext)) = name.rsplit_once('.') else {
@@ -578,6 +532,32 @@ impl PartialOrd for ScoredItem<'_> {
     }
 }
 
+/// Keep the `limit` smallest of `rels` by `Path` order in `heap`. `rels`
+/// come in string order, which bounds how far the scan has to go.
+fn push_smallest<'a>(
+    heap: &mut BinaryHeap<PathOrd<'a>>,
+    rels: impl Iterator<Item = &'a str>,
+    limit: usize,
+) {
+    if limit == 0 {
+        return;
+    }
+    for rel in rels {
+        if heap.len() < limit {
+            heap.push(PathOrd(rel));
+        } else {
+            let max_rel = heap.peek().expect("limit > 0 and heap is full").0;
+            if past_path_bound(max_rel, rel) {
+                break;
+            }
+            if Path::new(rel) < Path::new(max_rel) {
+                heap.pop();
+                heap.push(PathOrd(rel));
+            }
+        }
+    }
+}
+
 /// Top `limit` notes matching `query` (or in `Path` order when `query` is
 /// empty), without statting files or allocating `PathBuf`/`String`.
 fn select_notes<'a>(
@@ -585,26 +565,10 @@ fn select_notes<'a>(
     query: &str,
     limit: usize,
 ) -> Vec<(&'a str, &'a Document)> {
-    if limit == 0 {
-        return Vec::new();
-    }
     if query.is_empty() {
         let cap = limit.min(store.len());
         let mut heap: BinaryHeap<PathOrd<'a>> = BinaryHeap::with_capacity(cap);
-        for rel in store.files() {
-            if heap.len() < limit {
-                heap.push(PathOrd(rel));
-            } else {
-                let max_rel = heap.peek().expect("limit > 0 and heap is full").0;
-                if past_path_bound(max_rel, rel) {
-                    break;
-                }
-                if Path::new(rel) < Path::new(max_rel) {
-                    heap.pop();
-                    heap.push(PathOrd(rel));
-                }
-            }
-        }
+        push_smallest(&mut heap, store.files(), limit);
         return heap
             .into_sorted_vec()
             .into_iter()
@@ -617,7 +581,11 @@ fn select_notes<'a>(
         .collect()
 }
 
-fn search_scored_top<'a>(
+/// Top `limit` matches behind [`Workspace::search_notes`] over one read of
+/// the store: root-relative paths, their documents and score (lower is
+/// better: 0 exact, 1 prefix, 2 substring, 3 subsequence; then gaps), best
+/// first, ties by `Path` order. Empty for an empty query or `limit == 0`.
+pub(crate) fn search_scored_top<'a>(
     store: &'a MemStore,
     query: &str,
     limit: usize,
@@ -626,9 +594,6 @@ fn search_scored_top<'a>(
         return Vec::new();
     }
     let q = Query::new(query);
-    if q.chars.is_empty() {
-        return Vec::new();
-    }
     let cap = limit.min(store.len());
     let mut heap: BinaryHeap<ScoredItem<'a>> = BinaryHeap::with_capacity(cap);
     let mut buf = Vec::new();

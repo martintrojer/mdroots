@@ -8,6 +8,7 @@ use mdroots_resolve::dialect::{LinkStyle, link_style};
 use mdroots_resolve::ladder::LinkStatus;
 use mdroots_syntax::{Dialect, parse};
 
+use crate::rename::stem;
 use crate::workspace::{Workspace, is_note, title};
 
 impl Workspace {
@@ -126,7 +127,11 @@ pub(crate) fn link_text(
                 false => markdown_destination(drop_ext(&p)),
             })
             .collect();
-        let dest = first_landing(store, from_rel, to_rel, dests, &|d| format!("[x]({d})"));
+        // The first destination that lands on the target, else the first.
+        let dest = dests
+            .iter()
+            .find(|d| lands(store, from_rel, to_rel, &format!("[x]({d})")))
+            .unwrap_or(&dests[0]);
         let text = match label {
             Some(l) => l.to_owned(),
             None => store
@@ -185,22 +190,6 @@ pub(crate) fn wiki_target(
     }
 }
 
-/// The first of `candidates` that, written by `as_link` in `from_rel`,
-/// [`lands`] on `to_rel`; else the first.
-fn first_landing(
-    store: &MemStore,
-    from_rel: &str,
-    to_rel: &str,
-    candidates: Vec<String>,
-    as_link: &dyn Fn(&str) -> String,
-) -> String {
-    let first = candidates[0].clone();
-    candidates
-        .into_iter()
-        .find(|c| lands(store, from_rel, to_rel, &as_link(c)))
-        .unwrap_or(first)
-}
-
 /// Whether `link` (written in `from_rel`) leads to `to_rel`, or to nothing
 /// when `to_rel` is not indexed. Text that does not parse as a link in
 /// `from_rel`'s dialect cannot be checked: it passes.
@@ -221,12 +210,6 @@ fn unsupported(s: &str) -> Error {
         ErrorKind::Unsupported,
         format!("{s:?}: not writable as a link"),
     )
-}
-
-/// The file name without its extension.
-fn stem(rel: &str) -> &str {
-    let name = rel.rsplit('/').next().unwrap_or(rel);
-    name.rsplit_once('.').map_or(name, |(s, _)| s)
 }
 
 /// `path` without its note extension (`.md`, `.markdown`, `.org`).

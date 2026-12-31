@@ -209,10 +209,7 @@ impl IndexState {
         let stale = self.name.as_deref() != Some(wanted.as_str());
         let unchecked = role == Role::Reconciler && !self.checked;
         if stale || unchecked {
-            let opened = match (stale, &self.name) {
-                (false, Some(name)) => open_db(&dir, &stem, name, role)?,
-                _ => open_db(&dir, &stem, &wanted, role)?,
-            };
+            let opened = open_db(&dir, &stem, &wanted, role)?;
             self.db_path = dir.join(opened.name.as_deref().unwrap_or(&wanted));
             self.db = opened.db;
             self.name = opened.name;

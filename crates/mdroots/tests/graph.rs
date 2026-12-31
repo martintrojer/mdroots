@@ -208,13 +208,7 @@ fn related_follows_directed_two_hop_paths_scored_by_intermediaries() {
         ("g.md", "[[b]]\n"),
         ("h.md", "[[a]] [[d]]\n"),
     ]);
-    let got: Vec<(String, usize)> = w
-        .related(&v("a.md"))
-        .unwrap()
-        .into_iter()
-        .map(|(n, s)| (names([n.path]).remove(0), s))
-        .collect();
-    assert_eq!(got, [("d.md".into(), 2)]);
+    assert_eq!(scored(&w, "a.md"), [("d.md".into(), 2)]);
 }
 
 fn scored(w: &Workspace, rel: &str) -> Vec<(String, usize)> {

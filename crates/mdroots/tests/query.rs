@@ -4,16 +4,18 @@
 //! filters backed by the graph module (orphan, missing backlink, related)
 //! are tested with the CLI.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use common::{both, opts, p};
 use mdroots::query::{
     NoteQuery, SortKey, TagExpr, day_range, format_rfc3339, parse_date, parse_sort,
 };
-use mdroots::{ErrorKind, Freshness, IndexMode, NoEnumerator, Options, Workspace};
-use mdroots_core::MemFs;
-use mdroots_roots::probe::{FakeProbe, MountInfo};
+use mdroots::{ErrorKind, Freshness, IndexMode, Options, Workspace};
+use mdroots_roots::probe::MountInfo;
 
 fn tags(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
@@ -124,15 +126,6 @@ fn tag_expression_syntax_errors() {
         ("a AND", "column 5: expected a tag"),
         ("AND a", "column 0: expected a tag"),
         ("a AND OR b", "column 6: expected a tag"),
-    ];
-    for (expr, want) in table {
-        assert_eq!(TagExpr::parse(expr).unwrap_err(), *want, "{expr:?}");
-    }
-}
-
-#[test]
-fn tag_expression_errors_name_a_column() {
-    let table: &[(&str, &str)] = &[
         ("", "column 0: expected a tag"),
         ("a,", "column 2: expected a tag"),
         ("a, ", "column 3: expected a tag"),
@@ -413,17 +406,8 @@ const VAULT: &[(&str, &str)] = &[
 ];
 
 fn vault() -> Workspace {
-    let mut fs = MemFs::new();
-    let mut probe = FakeProbe::new().home("/h");
-    for (path, text) in VAULT {
-        fs = fs.with_file(path, text);
-        probe = probe.file(path, text);
-    }
-    let opts = Options::default()
-        .fs(Arc::new(fs))
-        .probe(Arc::new(probe))
-        .enumerator(Arc::new(NoEnumerator))
-        .index(IndexMode::Memory);
+    let (fs, probe) = both(VAULT);
+    let opts = opts(Arc::new(fs), Arc::new(probe)).index(IndexMode::Memory);
     let ws = Workspace::open_for(Path::new("/v/a.md"), opts).unwrap();
     assert_eq!(ws.freshness(), Freshness::Fresh);
     ws
@@ -436,10 +420,6 @@ fn names(ws: &Workspace, q: &NoteQuery) -> Vec<String> {
         .into_iter()
         .map(|n| n.path.file_name().unwrap().to_string_lossy().into_owned())
         .collect()
-}
-
-fn p(s: &str) -> PathBuf {
-    PathBuf::from(s)
 }
 
 fn tag(s: &str) -> TagExpr {
@@ -641,18 +621,9 @@ fn graph_filters_on_a_lazy_root_are_unsupported() {
         local: false,
         dev: 7,
     };
-    let mut fs = MemFs::new();
-    let mut probe = FakeProbe::new().home("/h");
-    for (path, text) in [("/net/a.md", "[[b]] #x"), ("/net/b.md", "")] {
-        fs = fs.with_file(path, text);
-        probe = probe.file(path, text);
-    }
+    let (fs, probe) = both(&[("/net/a.md", "[[b]] #x"), ("/net/b.md", "")]);
     let probe = probe.mount("/net", nfs);
-    let opts = Options::default()
-        .fs(Arc::new(fs))
-        .probe(Arc::new(probe))
-        .enumerator(Arc::new(NoEnumerator))
-        .index(IndexMode::Memory);
+    let opts = opts(Arc::new(fs), Arc::new(probe)).index(IndexMode::Memory);
     let ws = Workspace::open_for(Path::new("/net/a.md"), opts).unwrap();
     assert_eq!(ws.freshness(), Freshness::Lazy);
 
@@ -689,17 +660,8 @@ fn path_sort_uses_component_order_with_limit() {
         ("/v/a-b.md", "# Same\n"),
         ("/v/a/z.md", "# Same\n"),
     ];
-    let mut fs = MemFs::new();
-    let mut probe = FakeProbe::new().home("/h");
-    for (path, text) in files {
-        fs = fs.with_file(path, text);
-        probe = probe.file(path, text);
-    }
-    let opts = Options::default()
-        .fs(Arc::new(fs))
-        .probe(Arc::new(probe))
-        .enumerator(Arc::new(NoEnumerator))
-        .index(IndexMode::Memory);
+    let (fs, probe) = both(&files);
+    let opts = opts(Arc::new(fs), Arc::new(probe)).index(IndexMode::Memory);
     let ws = Workspace::open_for(Path::new("/v/a-b.md"), opts).unwrap();
 
     let mut q = NoteQuery::default();
@@ -726,17 +688,8 @@ fn desc_tie_breaks_stay_ascending_and_none_timestamps_sort_last() {
         ("/v/none_b.md", "---\ntitle: Bravo\n---\n"),
         ("/v/none_a.md", "---\ntitle: Alpha\n---\n"),
     ];
-    let mut fs = MemFs::new();
-    let mut probe = FakeProbe::new().home("/h");
-    for (path, text) in files {
-        fs = fs.with_file(path, text);
-        probe = probe.file(path, text);
-    }
-    let opts = Options::default()
-        .fs(Arc::new(fs))
-        .probe(Arc::new(probe))
-        .enumerator(Arc::new(NoEnumerator))
-        .index(IndexMode::Memory);
+    let (fs, probe) = both(&files);
+    let opts = opts(Arc::new(fs), Arc::new(probe)).index(IndexMode::Memory);
     let ws = Workspace::open_for(Path::new("/v/a.md"), opts).unwrap();
 
     // Created DESC: dated notes tie on date -> title ASC (Beta, Same), then path ASC (a.md, z.md);
@@ -762,17 +715,8 @@ fn non_ascii_greek_sigma_tag_case_folding() {
         ("/v/final.md", "---\ntags: [ος]\n---\n"),
         ("/v/medial.md", "---\ntags: [οσ]\n---\n"),
     ];
-    let mut fs = MemFs::new();
-    let mut probe = FakeProbe::new().home("/h");
-    for (path, text) in files {
-        fs = fs.with_file(path, text);
-        probe = probe.file(path, text);
-    }
-    let opts = Options::default()
-        .fs(Arc::new(fs))
-        .probe(Arc::new(probe))
-        .enumerator(Arc::new(NoEnumerator))
-        .index(IndexMode::Memory);
+    let (fs, probe) = both(&files);
+    let opts = opts(Arc::new(fs), Arc::new(probe)).index(IndexMode::Memory);
     let ws = Workspace::open_for(Path::new("/v/upper.md"), opts).unwrap();
 
     // `"ΟΣ".to_lowercase() == "ος"` (final sigma), NOT `"οσ"`.
@@ -823,10 +767,11 @@ fn created_falls_back_to_the_file_birth_time() {
     let root = dir.path().canonicalize().unwrap();
     std::fs::write(root.join("a.md"), "# A\n").unwrap();
     let ws = Workspace::open_at(&root, Options::default().index(IndexMode::Memory)).unwrap();
-    let n = ws.notes().into_iter().next().unwrap();
-    let Some(born) = n.created else {
+    let Ok(born) = std::fs::metadata(root.join("a.md")).and_then(|m| m.created()) else {
         return; // This filesystem reports no birth time.
     };
+    let n = ws.notes().into_iter().next().unwrap();
+    assert_eq!(n.created, Some(born));
     let mut q = NoteQuery::default();
     q.created_after = Some(born - Duration::from_secs(60));
     q.created_before = Some(born + Duration::from_secs(60));

@@ -2,8 +2,10 @@
 //! holding the same files): link repair for broken links and anchors and
 //! ambiguous links, link conversion and link selection.
 
+mod common;
+
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use mdroots::{
@@ -11,6 +13,8 @@ use mdroots::{
 };
 use mdroots_core::MemFs;
 use mdroots_roots::probe::FakeProbe;
+
+use common::{both, opts, p};
 
 /// A root at `/v` (a `.obsidian` marker: wiki links by stem) holding
 /// `files`, opened at the first one.
@@ -20,21 +24,9 @@ fn ws(files: &[(&str, &str)]) -> Workspace {
 
 /// [`ws`] with `app` as the Obsidian config (`.obsidian/app.json`).
 fn ws_with(files: &[(&str, &str)], app: &str) -> Workspace {
-    let mut fs = MemFs::new();
-    let mut probe = FakeProbe::new().home("/h");
-    for (path, text) in files.iter().chain(&[("/v/.obsidian/app.json", app)]) {
-        fs = fs.with_file(path, text);
-        probe = probe.file(path, text);
-    }
-    let opts = Options::default()
-        .fs(Arc::new(fs))
-        .probe(Arc::new(probe))
-        .enumerator(Arc::new(NoEnumerator));
+    let (fs, probe) = both(files.iter().chain(&[("/v/.obsidian/app.json", app)]));
+    let opts = opts(Arc::new(fs), Arc::new(probe));
     Workspace::open_for(Path::new(files[0].0), opts).unwrap()
-}
-
-fn p(s: &str) -> PathBuf {
-    PathBuf::from(s)
 }
 
 /// The byte range of the first `needle` in `hay`.
@@ -196,20 +188,6 @@ fn wiki_path_falls_back_when_the_stem_is_shared() {
         changes(at(a, "[[du.md]]")),
         ["[[du]] [[one/dup.md]]\n", "[[du]] [[two/dup.md]]\n"]
     );
-}
-
-#[test]
-fn cursor_at_link_end_selects_it() {
-    let a = "x [[missing]] y\n";
-    let w = ws(&[("/v/a.md", a), ("/v/missing-note.md", "")]);
-    let end = at(a, "[[missing]]").end;
-    assert_eq!(fixes(&w, "/v/a.md", end..end).len(), 2);
-    let start = at(a, "[[missing]]").start;
-    assert_eq!(fixes(&w, "/v/a.md", start..start).len(), 2);
-    assert!(fixes(&w, "/v/a.md", end + 1..end + 1).is_empty());
-    // A selection overlapping the link selects it; touching it does not.
-    assert_eq!(fixes(&w, "/v/a.md", 0..start + 1).len(), 2);
-    assert!(fixes(&w, "/v/a.md", 0..start).is_empty());
 }
 
 #[test]
@@ -818,16 +796,8 @@ fn no_link_selection_over_a_link_two_lines_or_no_match() {
 #[test]
 fn lazy_root_uses_lazy_policy_for_link_fixes() {
     let a = "[[nowhere]] and [gone](gone.md)\n";
-    let mut fs = MemFs::new();
-    let mut probe = FakeProbe::new().home("/h");
-    for (path, text) in [("/v/.mdroots", ""), ("/v/a.md", a)] {
-        fs = fs.with_file(path, text);
-        probe = probe.file(path, text);
-    }
-    let opts = Options::default()
-        .fs(Arc::new(fs))
-        .probe(Arc::new(probe))
-        .enumerator(Arc::new(NoEnumerator));
+    let (fs, probe) = both(&[("/v/.mdroots", ""), ("/v/a.md", a)]);
+    let opts = opts(Arc::new(fs), Arc::new(probe));
     let w = Workspace::open_single(Path::new("/v/a.md"), opts).unwrap();
     assert_eq!(w.freshness(), mdroots::Freshness::Lazy);
     // Bare wiki link is NotInWorkingSet on a lazy root: no quick fix.
@@ -841,16 +811,20 @@ fn lazy_root_uses_lazy_policy_for_link_fixes() {
 #[test]
 fn non_empty_selection_touching_link_boundary_does_not_select_link() {
     let a = "Bee [[miss]] end\n";
-    let w = ws(&[("/v/a.md", a), BEE]);
+    let w = ws(&[("/v/a.md", a), BEE, ("/v/missing-note.md", "")]);
     let link = at(a, "[[miss]]");
-    // Empty cursor at either boundary selects the link.
-    assert!(!quick(&w, "/v/a.md", link.start..link.start).is_empty());
-    assert!(!quick(&w, "/v/a.md", link.end..link.end).is_empty());
+    // Empty cursor at either boundary selects the link, one byte past not.
+    assert_eq!(quick(&w, "/v/a.md", link.start..link.start).len(), 2);
+    assert_eq!(quick(&w, "/v/a.md", link.end..link.end).len(), 2);
+    assert!(fixes(&w, "/v/a.md", link.end + 1..link.end + 1).is_empty());
     // Non-empty range ending at link.start or starting at link.end does NOT overlap the link.
     assert!(quick(&w, "/v/a.md", 0..link.start).is_empty());
     assert!(quick(&w, "/v/a.md", link.end..a.len()).is_empty());
     // Non-empty range overlapping by one byte selects the link.
-    assert!(!quick(&w, "/v/a.md", link.start - 1..link.start + 1).is_empty());
+    assert_eq!(
+        quick(&w, "/v/a.md", link.start - 1..link.start + 1).len(),
+        2
+    );
     assert!(!quick(&w, "/v/a.md", link.end - 1..link.end + 1).is_empty());
     // Link selection still runs when no link overlaps the selection.
     let f = fixes(&w, "/v/a.md", at(a, "Bee"));
@@ -880,4 +854,17 @@ fn reference_heavy_note_fixes_prose_usage_and_definition() {
     let def = quick(&w, "/v/a.md", at(&a, "[r42]: missing-42.md"));
     assert_eq!(titles(&def), ["Create note missing-42.md"]);
     assert_eq!(code(&def[0]), DiagCode::BrokenLink);
+}
+
+#[test]
+fn flow_map_links_sharing_a_range_get_each_fix_once() {
+    let a = "---\nfoo: {y: '[[missing]]', z: '[[missing2]]'}\n---\n";
+    let w = ws(&[("/v/a.md", a)]);
+    let all = fixes(&w, "/v/a.md", 0..a.len());
+    let got = titles(&all);
+    let mut unique = got.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(got.len(), unique.len(), "{got:?}");
+    assert!(got.contains(&"Create note missing2.md"), "{got:?}");
 }

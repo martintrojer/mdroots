@@ -1,16 +1,17 @@
 //! `Workspace::full_text` on in-memory trees and on a copy of
 //! tests/corpus/zkvault in a temp dir, with a temp cache dir.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use common::{both, opts};
 use mdroots::{
     Cancel, ErrorKind, Hit, IndexMode, NoEnumerator, Options, Role, StdFs, StdProbe, Workspace,
 };
-use mdroots_core::MemFs;
-use mdroots_roots::probe::FakeProbe;
 
 fn copy_dir(src: &Path, dst: &Path) {
     fs::create_dir_all(dst).unwrap();
@@ -146,16 +147,8 @@ fn a_peer_scans_the_text_it_serves() {
 }
 
 fn mem_ws(files: &[(&str, &str)]) -> Workspace {
-    let mut fs = MemFs::new().with_file("/v/.mdroots", "");
-    let mut probe = FakeProbe::new().home("/h").file("/v/.mdroots", "");
-    for (path, text) in files {
-        fs = fs.with_file(path, text);
-        probe = probe.file(path, text);
-    }
-    let o = Options::default()
-        .fs(Arc::new(fs))
-        .probe(Arc::new(probe))
-        .enumerator(Arc::new(NoEnumerator));
+    let (fs, probe) = both([("/v/.mdroots", "")].iter().chain(files));
+    let o = opts(Arc::new(fs), Arc::new(probe));
     Workspace::open_for(Path::new("/v/a.md"), o).unwrap()
 }
 

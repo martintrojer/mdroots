@@ -3,12 +3,13 @@
 //! those of [zk](https://github.com/zk-org/zk) and
 //! [Obsidian](https://obsidian.md).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mdroots::{ErrorKind, LinkStyle, NoEnumerator, Options, Workspace, relative_path};
-use mdroots_core::MemFs;
-use mdroots_roots::probe::FakeProbe;
+use common::{both, opts, p};
+use mdroots::{ErrorKind, LinkStyle, Workspace, relative_path};
 
 const NOTES: &[(&str, &str)] = &[
     ("/v/a.md", "# Alpha\n"),
@@ -20,21 +21,9 @@ const NOTES: &[(&str, &str)] = &[
 
 /// A root at `/v` holding `NOTES` plus `extra` (configs or a marker).
 fn ws(extra: &[(&str, &str)]) -> Workspace {
-    let mut fs = MemFs::new();
-    let mut probe = FakeProbe::new().home("/h");
-    for (path, text) in NOTES.iter().chain(extra) {
-        fs = fs.with_file(path, text);
-        probe = probe.file(path, text);
-    }
-    let opts = Options::default()
-        .fs(Arc::new(fs))
-        .probe(Arc::new(probe))
-        .enumerator(Arc::new(NoEnumerator));
+    let (fs, probe) = both(NOTES.iter().chain(extra));
+    let opts = opts(Arc::new(fs), Arc::new(probe));
     Workspace::open_for(Path::new("/v/a.md"), opts).unwrap()
-}
-
-fn p(s: &str) -> PathBuf {
-    PathBuf::from(s)
 }
 
 fn link(w: &Workspace, from: &str, to: &str, label: Option<&str>) -> String {

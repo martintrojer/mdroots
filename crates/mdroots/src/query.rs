@@ -112,9 +112,12 @@ fn tag_matches(pat: &str, has_glob: bool, text: &str) -> bool {
             text.to_lowercase() == pat
         }
     } else if text.is_ascii() && pat.is_ascii() {
-        glob_ascii(pat.as_bytes(), text.as_bytes())
+        let lower = |c: u8| c.to_ascii_lowercase();
+        glob(pat.as_bytes(), text.as_bytes(), (b'*', b'?'), lower)
     } else {
-        glob(pat, &text.to_lowercase())
+        let pat: Vec<char> = pat.chars().collect();
+        let text: Vec<char> = text.to_lowercase().chars().collect();
+        glob(&pat, &text, ('*', '?'), |c| c)
     }
 }
 
@@ -303,61 +306,37 @@ impl Parser<'_> {
     }
 }
 
-/// Whether ASCII `text` (compared lowercase) matches lowercase ASCII `pat`
-/// (`*` any run, `?` one byte).
-fn glob_ascii(pat: &[u8], text: &[u8]) -> bool {
+/// Whether `text`, each element passed through `norm`, matches `pat`
+/// (`star` any run, `one` one element).
+fn glob<T: Copy + PartialEq>(
+    pat: &[T],
+    text: &[T],
+    (star, one): (T, T),
+    norm: impl Fn(T) -> T,
+) -> bool {
     let (mut pi, mut ti) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
+    let mut back: Option<(usize, usize)> = None;
     while ti < text.len() {
         match pat.get(pi) {
-            Some(b'*') => {
-                star = Some((pi, ti));
+            Some(&c) if c == star => {
+                back = Some((pi, ti));
                 pi += 1;
             }
-            Some(&c) if c == b'?' || c == text[ti].to_ascii_lowercase() => {
+            Some(&c) if c == one || c == norm(text[ti]) => {
                 pi += 1;
                 ti += 1;
             }
-            _ => match star {
+            _ => match back {
                 Some((sp, st)) => {
                     pi = sp + 1;
                     ti = st + 1;
-                    star = Some((sp, st + 1));
+                    back = Some((sp, st + 1));
                 }
                 None => return false,
             },
         }
     }
-    pat[pi..].iter().all(|&c| c == b'*')
-}
-
-/// Whether `text` matches `pat` (`*` any run, `?` one character).
-fn glob(pat: &str, text: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while ti < t.len() {
-        match p.get(pi) {
-            Some('*') => {
-                star = Some((pi, ti));
-                pi += 1;
-            }
-            Some(&c) if c == '?' || c == t[ti] => {
-                pi += 1;
-                ti += 1;
-            }
-            _ => match star {
-                Some((sp, st)) => {
-                    pi = sp + 1;
-                    ti = st + 1;
-                    star = Some((sp, st + 1));
-                }
-                None => return false,
-            },
-        }
-    }
-    p[pi..].iter().all(|&c| c == '*')
+    pat[pi..].iter().all(|&c| c == star)
 }
 
 // ---------------------------------------------------------------------------
@@ -666,10 +645,9 @@ impl Workspace {
             let rel = self.rel(t)?;
             let store = self.store();
             let set: BTreeSet<String> = store
-                .backlinks(&rel)
+                .graph_in(&rel)
                 .into_iter()
-                .filter(|(from, _)| *from != rel && store.document(from).is_some())
-                .map(|(from, _)| from)
+                .map(str::to_owned)
                 .collect();
             all = Some(match all {
                 Some(a) => a.intersection(&set).cloned().collect(),

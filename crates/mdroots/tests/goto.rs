@@ -1,25 +1,11 @@
 //! Tests for [`Workspace::goto`] and [`mdroots::names`], on in-memory trees.
 
+mod common;
+
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use mdroots::{NoEnumerator, Options, RootMode, Workspace, names};
-use mdroots_core::MemFs;
-use mdroots_roots::probe::FakeProbe;
-
-fn open(files: &[(&str, &str)], at: &str) -> Workspace {
-    let mut fs = MemFs::new();
-    let mut probe = FakeProbe::new().home("/h");
-    for (path, text) in files {
-        fs = fs.with_file(path, text);
-        probe = probe.file(path, text);
-    }
-    let opts = Options::default()
-        .fs(Arc::new(fs))
-        .probe(Arc::new(probe))
-        .enumerator(Arc::new(NoEnumerator));
-    Workspace::open_for(Path::new(at), opts).unwrap()
-}
+use common::open;
+use mdroots::{RootMode, Workspace, names};
 
 const NOTE: &str = "\
 ---
@@ -57,18 +43,14 @@ fn at(ws: &Workspace, needle: &str) -> Option<mdroots::Goto> {
     ws.goto(Path::new("/v/note.md"), off).unwrap()
 }
 
-fn heading_text(r: std::ops::Range<usize>, text: &str) -> String {
-    text[r].to_owned()
-}
-
 #[test]
 fn in_document_anchors_go_to_the_heading() {
     let ws = ws();
     let g = at(&ws, "[the setup]").unwrap();
     assert_eq!(g.targets, [PathBuf::from("/v/note.md")]);
-    assert_eq!(heading_text(g.heading.unwrap(), NOTE), "## Setup\n");
+    assert_eq!(&NOTE[g.heading.unwrap()], "## Setup\n");
     let g = at(&ws, "[[#Usage]]").unwrap();
-    assert_eq!(heading_text(g.heading.unwrap(), NOTE), "## Usage\n");
+    assert_eq!(&NOTE[g.heading.unwrap()], "## Usage\n");
 }
 
 #[test]
@@ -77,7 +59,7 @@ fn a_wiki_anchor_in_another_note_matches_by_github_slug() {
     let g = at(&ws, "[[other#").unwrap();
     assert_eq!(g.targets, [PathBuf::from("/v/other.md")]);
     let other = "# Other\n\n## Part Two\n";
-    assert_eq!(heading_text(g.heading.unwrap(), other), "## Part Two\n");
+    assert_eq!(&other[g.heading.unwrap()], "## Part Two\n");
 }
 
 #[test]

@@ -15,7 +15,7 @@ use mdroots_resolve::normalize::percent_decode;
 use mdroots_syntax::{Anchor, Context, Dialect, Document, Link, LinkKind, parse};
 
 use crate::links::{link_text, wiki_target};
-use crate::notes::score;
+use crate::notes::{score, search_scored_top};
 use crate::rename::{
     Rewrite, TextEdit, WorkspaceEdit, is_reference_usage, lands_after, link_path, parent,
     path_span, stem, text_close,
@@ -100,7 +100,13 @@ impl Workspace {
             .filter(|l| counts(l) && !is_reference_usage(doc, l))
             .cloned()
             .collect();
-        links.sort_by_key(|l| (l.range.start, l.range.end));
+        // Frontmatter flow-map leaves each scan the rest of their line, so
+        // one source link can be parsed twice.
+        links.sort_by(|a, b| {
+            let key = |l: &Link| (l.range.start, l.range.end);
+            (key(a), a.target().raw()).cmp(&(key(b), b.target().raw()))
+        });
+        links.dedup_by(|a, b| a.range == b.range && a.target().raw() == b.target().raw());
         let ctx = Ctx {
             ws: self,
             store: &store,
@@ -111,17 +117,10 @@ impl Workspace {
         let mut out = Vec::new();
         if !links.is_empty() {
             let policy = store.reporting_policy(self.freshness() == Freshness::Lazy);
-            let mut diags = Vec::new();
             for link in &links {
                 cancel.check()?;
                 if let Some(d) = policy.diagnostic_for_link(&store, &rel, link) {
-                    diags.push(d);
-                }
-            }
-            for link in &links {
-                cancel.check()?;
-                for d in diags.iter().filter(|d| d.range == link.range) {
-                    out.extend(ctx.for_diagnostic(link, d));
+                    out.extend(ctx.for_diagnostic(link, &d));
                 }
                 out.extend(ctx.convert(link));
             }
@@ -188,14 +187,13 @@ impl Ctx<'_> {
         if query.is_empty() {
             return Vec::new();
         }
-        self.ws
-            .search_scored_top(self.store, query, MAX_CANDIDATES + 1)
+        search_scored_top(self.store, query, MAX_CANDIDATES + 1)
             .into_iter()
-            .filter(|(rel, (tier, _))| *tier <= 2 && *rel != self.from)
+            .filter(|(rel, _, (tier, _))| *tier <= 2 && *rel != self.from)
             .take(MAX_CANDIDATES)
-            .filter_map(|(rel, _)| {
+            .filter_map(|(rel, doc, _)| {
                 let edit = self.path_text(link, rel)?;
-                let title = title(rel, self.store.document(rel)?);
+                let title = title(rel, doc);
                 Some((format!("Change to {title}"), edit))
             })
             .collect()
@@ -263,9 +261,7 @@ impl Ctx<'_> {
             slash(inside)
         } else if let Some(r) = written.strip_prefix('/') {
             r.to_owned()
-        } else if wiki && !written.contains('/') {
-            join(parent(self.from), &written)
-        } else if wiki {
+        } else if wiki && written.contains('/') {
             written.clone()
         } else {
             join(parent(self.from), &written)
@@ -444,13 +440,11 @@ impl Ctx<'_> {
             style,
             LinkStyle::MarkdownRelative { .. } | LinkStyle::MarkdownRootRelative { .. }
         );
-        let found: Vec<Candidate> = self
-            .ws
-            .search_scored_top(self.store, trimmed, MAX_CANDIDATES + 1)
+        let found: Vec<Candidate> = search_scored_top(self.store, trimmed, MAX_CANDIDATES + 1)
             .into_iter()
-            .filter(|(rel, (tier, _))| *tier <= 1 && *rel != self.from)
+            .filter(|(rel, _, (tier, _))| *tier <= 1 && *rel != self.from)
             .take(MAX_CANDIDATES)
-            .filter_map(|(rel, _)| {
+            .filter_map(|(rel, note, _)| {
                 let plain = link_text(self.store, self.from, rel, style, None, None).ok();
                 // `[[b]]`, not `[[b|b]]`.
                 let text = match plain {
@@ -471,7 +465,7 @@ impl Ctx<'_> {
                 {
                     return None;
                 }
-                let title = title(rel, self.store.document(rel)?);
+                let title = title(rel, note);
                 Some((
                     format!("Link to {title}"),
                     self.one_edit(span.clone(), text),
@@ -536,7 +530,7 @@ fn has_ext(name: &str) -> bool {
 
 /// `rel` joined under the directory `dir` (root-relative, `""` at the
 /// root); `..` is folded later.
-fn join(dir: &str, rel: &str) -> String {
+pub(crate) fn join(dir: &str, rel: &str) -> String {
     match dir.is_empty() {
         true => rel.to_owned(),
         false => format!("{dir}/{rel}"),
