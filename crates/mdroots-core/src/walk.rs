@@ -1,5 +1,5 @@
-//! The M1 markdown walk (docs/specs/roots.md Stage 4, minus budgets and ignore
-//! files): sequential, sorted, no symlink following.
+//! The plain markdown walk (docs/specs/roots.md Stage 4, without budgets or
+//! ignore files): sequential, sorted, no symlink following.
 
 use std::path::Path;
 
@@ -42,7 +42,8 @@ pub fn pruned_dir(name: &str) -> bool {
 /// that are neither regular files nor dirs (symlinks are not followed), and
 /// dataless entries (cloud placeholders: such dirs are not descended, such
 /// files not listed, since touching them would download them).
-/// `.gitignore` is not honoured in M1 (deferred to mdroots-roots).
+/// Ignore files such as `.gitignore` are not read; mdroots-roots discovery
+/// honours them.
 /// Checks `cancel` before each directory; unreadable subdirectories are skipped,
 /// an unreadable root is an error.
 pub fn walk_md(fs: &dyn FileSystem, root: &Path, cancel: &Cancel) -> Result<Vec<String>, Error> {

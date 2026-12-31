@@ -47,20 +47,8 @@ pub fn normalize(link: &Link, case_sensitive: bool) -> Normalized {
     let raw = link.target().raw();
     let path = link.target().path();
     let mut n = Normalized::default();
-    let rest = match link_scheme(raw) {
-        Some(s) if s.eq_ignore_ascii_case("id") => {
-            n.id_ref = true;
-            strip_scheme(path, "id")
-        }
-        Some(s) if s.eq_ignore_ascii_case("file") => {
-            n.scheme = Some("file".to_owned());
-            strip_file(path)
-        }
-        Some(s) => {
-            n.scheme = Some(s.to_ascii_lowercase());
-            return n;
-        }
-        None => path,
+    let Some(rest) = apply_scheme(&mut n, raw, path) else {
+        return n;
     };
     finish_path(&mut n, rest, case_sensitive);
     n.anchor = link.target().anchor().map(decode_anchor);
@@ -76,25 +64,33 @@ pub fn normalize(link: &Link, case_sensitive: bool) -> Normalized {
 /// splitting `#anchor` and org `::search` itself.
 pub fn normalize_str(raw: &str, case_sensitive: bool) -> Normalized {
     let mut n = Normalized::default();
-    let rest = match link_scheme(raw) {
-        Some(s) if s.eq_ignore_ascii_case("id") => {
-            n.id_ref = true;
-            &raw[s.len() + 1..]
-        }
-        Some(s) if s.eq_ignore_ascii_case("file") => {
-            n.scheme = Some("file".to_owned());
-            strip_file(raw)
-        }
-        Some(s) => {
-            n.scheme = Some(s.to_ascii_lowercase());
-            return n;
-        }
-        None => raw,
+    let Some(rest) = apply_scheme(&mut n, raw, raw) else {
+        return n;
     };
     let (path, anchor) = split_anchor(rest);
     finish_path(&mut n, path, case_sensitive);
     n.anchor = anchor.as_ref().map(decode_anchor);
     n
+}
+
+/// Record the scheme of `raw` in `n` and return the part of `path` to key;
+/// `None` for another scheme, which has no key.
+fn apply_scheme<'a>(n: &mut Normalized, raw: &str, path: &'a str) -> Option<&'a str> {
+    match link_scheme(raw) {
+        Some(s) if s.eq_ignore_ascii_case("id") => {
+            n.id_ref = true;
+            Some(strip_scheme(path, "id"))
+        }
+        Some(s) if s.eq_ignore_ascii_case("file") => {
+            n.scheme = Some("file".to_owned());
+            Some(strip_file(path))
+        }
+        Some(s) => {
+            n.scheme = Some(s.to_ascii_lowercase());
+            None
+        }
+        None => Some(path),
+    }
 }
 
 /// Decode `%XX` escapes; a `%` not followed by two hex digits is kept, and

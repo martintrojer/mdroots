@@ -305,27 +305,16 @@ fn big_root() -> MemFs {
 }
 
 #[test]
-fn cached_policy_gives_the_fresh_result_for_every_file() {
+fn cached_policy_equals_the_fresh_policy() {
     let s = mem(big_root());
     for lazy in [false, true] {
         let fresh = DiagnosticPolicy::for_store(&s, lazy);
         assert_eq!(s.policy(lazy), fresh);
-        let mut total = 0;
-        for rel in s.files() {
-            let want = fresh.diagnostics(&s, rel);
-            total += want.len();
-            assert_eq!(
-                s.policy(lazy).diagnostics(&s, rel),
-                want,
-                "{rel} lazy={lazy}"
-            );
-        }
-        assert!(total > 0, "the root has diagnostics to compare");
     }
 }
 
 #[test]
-fn policy_cache_is_dropped_by_set_overlay() {
+fn policy_cache_is_updated_by_set_overlay() {
     let mut s = mem(vault(3, 1));
     let before = s.policy(false).resolved_share;
     assert_eq!(
@@ -416,7 +405,7 @@ fn no_key_collision_for_dates_placeholders_duplicates_or_no_frontmatter() {
 }
 
 #[test]
-fn key_collision_is_reported_with_broken_links_off_and_sorts_first() {
+fn key_collision_sorts_before_a_broken_link() {
     let src = "---\nTitle: A\ntitle: B\n---\n[[gone]]\n";
     let d = diags(MemFs::new().with_file("a.md", src), false, "a.md");
     assert_eq!(

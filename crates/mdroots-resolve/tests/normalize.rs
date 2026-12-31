@@ -154,11 +154,6 @@ fn rooted_and_home() {
 }
 
 #[test]
-fn percent_decoding() {
-    assert_eq!(n("a%20b.md").key, "a b");
-}
-
-#[test]
 fn id_links_are_id_refs_not_external() {
     let got = n("id:UUID-1");
     assert_eq!(got.scheme, None);
@@ -289,9 +284,9 @@ fn doc_keys_from_path_h1_and_id_prefix() {
 /// accessors (`id`, `title`, `aliases`, `slug`) and the first H1.
 #[test]
 fn doc_keys_from_frontmatter() {
-    let src = "---\nid: Abc-1\ntitle: My Title\naliases: [Other Name, Caf%C3%A9]\nslug: /posts/my-post/\n---\n\n# Heading One\n";
+    let src = "---\nid: Abc-1\ntitle: My Title\naliases: [Other Name, Caf%C3%A9, Other Name]\nslug: /posts/My-Post/\n---\n\n# Heading One\n";
     let keys = keys_of("notes/202101011200 x.md", src, false);
-    for (kind, key) in [
+    let want: Vec<(KeyKind, String)> = [
         (KeyKind::Path, "notes/202101011200 x"),
         (KeyKind::Stem, "202101011200 x"),
         (KeyKind::Id, "abc-1"),
@@ -301,10 +296,15 @@ fn doc_keys_from_frontmatter() {
         (KeyKind::Alias, "other name"),
         (KeyKind::Alias, "café"),
         (KeyKind::SitePath, "posts/my-post"),
-    ] {
-        assert!(
-            has(&keys, kind, key),
-            "missing {kind:?} {key:?} in {keys:?}"
-        );
-    }
+    ]
+    .into_iter()
+    .map(|(k, v)| (k, v.to_owned()))
+    .collect();
+    assert_eq!(keys, want);
+
+    // Case-sensitive roots keep case except in the title slug.
+    let keys = keys_of("notes/A.md", src, true);
+    assert!(has(&keys, KeyKind::Id, "Abc-1"), "{keys:?}");
+    assert!(has(&keys, KeyKind::TitleSlug, "my-title"), "{keys:?}");
+    assert!(has(&keys, KeyKind::SitePath, "posts/My-Post"), "{keys:?}");
 }

@@ -146,6 +146,10 @@ impl Backlinks {
         for to in old_out {
             self.in_edges[to as usize].retain(|&from| from != id);
         }
+        let before_rel = |from: NoteId| {
+            let slot = slots[from as usize].as_ref();
+            &*slot.expect("an indexed note has a slot").path < rel
+        };
         let out_targets = &mut self.outgoing[id as usize];
         let out_edges = &mut self.out_edges[id as usize];
         let mut rest = edges.as_slice();
@@ -155,24 +159,12 @@ impl Backlinks {
             rest = &rest[n..];
             out_targets.push(to);
             let bucket = &mut self.by_target[to as usize];
-            let pos = bucket.partition_point(|&(from, _)| {
-                let p = &*slots[from as usize]
-                    .as_ref()
-                    .expect("an indexed note has a slot")
-                    .path;
-                p < rel
-            });
+            let pos = bucket.partition_point(|&(from, _)| before_rel(from));
             bucket.splice(pos..pos, run.iter().map(|&(_, i)| (id, i)));
             if to != id {
                 out_edges.push(to);
                 let in_bucket = &mut self.in_edges[to as usize];
-                let in_pos = in_bucket.partition_point(|&from| {
-                    let p = &*slots[from as usize]
-                        .as_ref()
-                        .expect("an indexed note has a slot")
-                        .path;
-                    p < rel
-                });
+                let in_pos = in_bucket.partition_point(|&from| before_rel(from));
                 in_bucket.insert(in_pos, id);
             }
         }
@@ -183,7 +175,6 @@ impl Backlinks {
 /// same-key edits update the totals incrementally without re-resolving old
 /// text.
 struct PolicyCache {
-    lazy: bool,
     total: u32,
     resolved: u32,
     /// Per-slot `(total, resolved)` counts, indexed by [`NoteId`].
@@ -197,7 +188,7 @@ impl PolicyCache {
         self.total = self.total - old_t + new_counts.0;
         self.resolved = self.resolved - old_r + new_counts.1;
         self.per_note[id as usize] = new_counts;
-        self.policy = policy_from_counts(self.total, self.resolved, conv, self.lazy);
+        self.policy = policy_from_counts(self.total, self.resolved, conv, self.policy.lazy);
     }
 }
 
@@ -667,7 +658,6 @@ impl MemStore {
         }
         let policy = policy_from_counts(total, resolved, &self.conventions, lazy);
         PolicyCache {
-            lazy,
             total,
             resolved,
             per_note,
@@ -731,11 +721,7 @@ impl MemStore {
             Some(index) => index,
             None => {
                 let built = self.build_backlinks_cancellable(Some(cancel))?;
-                let _ = self.caches.backlinks.set(built);
-                self.caches
-                    .backlinks
-                    .get()
-                    .expect("backlinks cache just populated")
+                self.caches.backlinks.get_or_init(|| built)
             }
         };
         Ok(self.backlinks_from(index, root_rel))
@@ -938,10 +924,18 @@ impl MemStore {
     /// Counted Resolved/Ambiguous outgoing backlink edges of `id` at `rel`,
     /// sorted by `(target_id, elem_idx)`.
     fn note_backlink_edges(&self, rel: &str, id: NoteId) -> Vec<(NoteId, usize)> {
-        let Some(doc) = self.slot(id).entry.current() else {
-            return Vec::new();
-        };
         let mut edges = Vec::new();
+        self.for_each_backlink_edge(rel, id, |to, elem_idx| edges.push((to, elem_idx)));
+        edges.sort_unstable();
+        edges
+    }
+
+    /// Calls `f` with `(target_id, elem_idx)` for each of those edges, in
+    /// link order.
+    fn for_each_backlink_edge(&self, rel: &str, id: NoteId, mut f: impl FnMut(NoteId, usize)) {
+        let Some(doc) = self.slot(id).entry.current() else {
+            return;
+        };
         for (elem_idx, elem) in doc.elements().iter().enumerate() {
             let Element::Link(l) = elem else {
                 continue;
@@ -960,12 +954,10 @@ impl MemStore {
                 let to = self.paths.get(t.as_str());
                 debug_assert!(to.is_some(), "backlink target {t} is not indexed");
                 if let Some(&to) = to {
-                    edges.push((to, elem_idx));
+                    f(to, elem_idx);
                 }
             }
         }
-        edges.sort_unstable();
-        edges
     }
 
     /// Iterates sources in path order, so every `by_target` and `in_edges`
@@ -983,37 +975,15 @@ impl MemStore {
             if let Some(cancel) = cancel {
                 cancel.check()?;
             }
-            let Some(doc) = self.slot(id).entry.current() else {
-                continue;
-            };
             let out_targets = &mut out.outgoing[id as usize];
             let outs = &mut out.out_edges[id as usize];
-            for (elem_idx, elem) in doc.elements().iter().enumerate() {
-                let Element::Link(l) = elem else {
-                    continue;
-                };
-                if !counts(l) {
-                    continue;
+            self.for_each_backlink_edge(from, id, |to, elem_idx| {
+                out.by_target[to as usize].push((id, elem_idx));
+                out_targets.push(to);
+                if to != id {
+                    outs.push(to);
                 }
-                let r = self.resolve_link(from, l, false);
-                if !matches!(r.status, LinkStatus::Resolved | LinkStatus::Ambiguous) {
-                    continue;
-                }
-                let mut targets = r.targets;
-                targets.sort();
-                targets.dedup();
-                for t in targets {
-                    let to = self.paths.get(t.as_str());
-                    debug_assert!(to.is_some(), "backlink target {t} is not indexed");
-                    if let Some(&to) = to {
-                        out.by_target[to as usize].push((id, elem_idx));
-                        out_targets.push(to);
-                        if to != id {
-                            outs.push(to);
-                        }
-                    }
-                }
-            }
+            });
             out_targets.sort_unstable();
             out_targets.dedup();
             outs.sort_unstable();
@@ -1123,7 +1093,6 @@ impl MemStore {
             return;
         }
 
-        self.caches = Caches::default();
         let id = match (found, indexed) {
             (Some(id), true) => id,
             (Some(id), false) => {
@@ -1143,6 +1112,7 @@ impl MemStore {
             (None, true) => self.add_slot(rel, fresh),
             (None, false) => return,
         };
+        self.caches = Caches::default();
         for (kind, key) in old {
             let Some(postings) = self.index.get_mut(&kind) else {
                 continue;
@@ -1233,7 +1203,6 @@ impl MemStore {
             .map(|id| self.slot(id).path.to_string())
             .collect();
         out.sort();
-        out.dedup();
         out
     }
 }
