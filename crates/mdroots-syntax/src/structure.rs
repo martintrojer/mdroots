@@ -90,7 +90,7 @@ fn markdown_with(src: &str, unfenced: bool) -> MarkdownPass {
     let mut links: Vec<Link> = Vec::new();
     let mut open: Vec<Open> = Vec::new();
     let mut heading: Option<OpenHeading> = None;
-    let mut slugger = slug::Slugger::new();
+    let mut slugger = slug::Slugger::default();
     let mut html_block: Option<usize> = None;
     let mut fm_block: Option<(Range<usize>, FrontmatterFormat)> = None;
     if let Some((range, format)) = empty {

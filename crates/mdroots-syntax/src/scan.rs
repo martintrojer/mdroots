@@ -496,13 +496,10 @@ impl Seg<'_> {
                 .map_or(text.len(), |n| hit + 1 + n);
             cursor = e;
             let tok = &text[s..e];
-            let lead = tok.len()
-                - tok
-                    .trim_start_matches(['(', '[', '"', '\'', '<', '*'])
-                    .len();
-            let tok = tok.trim_start_matches(['(', '[', '"', '\'', '<', '*']);
-            let tok =
-                tok.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '"', '\'', '>', '*']);
+            let trimmed = tok.trim_start_matches(['(', '[', '"', '\'', '<', '*']);
+            let lead = tok.len() - trimmed.len();
+            let tok = trimmed
+                .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '"', '\'', '>', '*']);
             let start = off + s + lead;
             if tok.is_empty()
                 || self
@@ -594,23 +591,19 @@ pub fn strip_position(text: &str) -> Option<(&str, usize)> {
             .filter(|&n| n > 0)
     };
     let (head, last) = text.rsplit_once(':')?;
-    num(last)?;
+    let last = num(last)?;
     if let Some((path, line)) = head.rsplit_once(':')
         && let Some(line) = num(line)
         && !path.is_empty()
     {
         return Some((path, line));
     }
-    let line = num(last)?;
-    (!head.is_empty()).then_some((head, line))
+    (!head.is_empty()).then_some((head, last))
 }
 
 /// Contains `/`, starts with `./ ../ ~/ /`, or ends in a 1-8 char
 /// alphanumeric extension after a non-empty stem.
 fn code_path_like(p: &str) -> bool {
-    if p.is_empty() || p.contains(char::is_whitespace) {
-        return false;
-    }
     p.contains('/')
         || p.starts_with('~')
         || p.rsplit_once('.').is_some_and(|(stem, ext)| {
@@ -783,7 +776,6 @@ fn shortcode(
     (!arg.is_empty() && b[i..].starts_with(close)).then_some((arg, i + close.len()))
 }
 
-/// `<a … href=…>` or `<img … src=…>` at `at`: value range and tag end.
 /// The byte range of the destination (`href` of `<a>`, `src` of `<img>`;
 /// the attribute's value, without quotes) in `tag`, an HTML link's source
 /// starting at its `<`, as the parser reads it: the attribute is found by
@@ -810,6 +802,7 @@ fn mark_html_failed(failed: &mut Vec<u8>, len: usize, positions: &[usize], flag:
     }
 }
 
+/// `<a … href=…>` or `<img … src=…>` at `at`: value range and tag end.
 fn html_link_cached(
     text: &str,
     at: usize,

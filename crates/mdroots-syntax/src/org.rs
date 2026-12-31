@@ -33,7 +33,7 @@ pub(crate) fn parse_org(src: &str) -> (Vec<Element>, Regions, Option<Frontmatter
     let lines = split_lines(src, base);
     let text = |l: &Line| &src[l.start..l.text_end];
 
-    let mut regions = Regions::whole(src, Context::Prose);
+    let mut regions = Regions::new(src.len());
     let mut elements = Vec::new();
     let mut abbrevs = Abbrevs::new();
     // Lines whose links org.rs emits (prose and headings), with their context.
@@ -94,7 +94,7 @@ pub(crate) fn parse_org(src: &str) -> (Vec<Element>, Regions, Option<Frontmatter
     });
 
     // The body.
-    let mut slugger = slug::Slugger::new();
+    let mut slugger = slug::Slugger::default();
     while i < lines.len() {
         let l = &lines[i];
         let t = text(l);

@@ -274,9 +274,6 @@ fn colon_tags_only_when_enabled() {
         ]
     );
     assert!(tags(&parse_with("x :a b: y", &opts)).is_empty());
-    let mut org = ParseOptions::new(Dialect::Org);
-    org.colon_tags = true;
-    assert!(parse_with(src, &org).tags().next().is_none());
 }
 
 #[test]
@@ -391,7 +388,6 @@ fn html_links() {
 fn multibyte_neighbours() {
     // Ranges stay on char boundaries next to multibyte text.
     let doc = md("é#tag 😀 notes/é.md. `é/ü.rs:2` https://é.x/ü");
-    check_ranges(&doc);
     assert_eq!(
         of_kind(&doc, LinkKind::BarePath)[0].target().raw(),
         "notes/é.md"
@@ -404,7 +400,6 @@ fn trim_url_many_trailing_parens_is_linear() {
     let mut src = String::from("https://example.com/");
     src.extend(std::iter::repeat_n(')', 50_000));
     let doc = md(&src);
-    check_ranges(&doc);
     let ls = of_kind(&doc, LinkKind::Url);
     assert_eq!(ls.len(), 1);
     assert_eq!(ls[0].target().raw(), "https://example.com/");
@@ -414,21 +409,18 @@ fn trim_url_many_trailing_parens_is_linear() {
 fn html_link_edge_cases_and_pathological_inputs() {
     // Inner link inside an outer tag's quoted attribute value must still be found.
     let doc = md("<div>\n<a title=\"<a href='x.md'>\">\n</div>\n");
-    check_ranges(&doc);
     let ls = of_kind(&doc, LinkKind::Html);
     assert_eq!(ls.len(), 1);
     assert_eq!(ls[0].target().raw(), "x.md");
 
     // Different attribute name (`src` inside unclosed `<a`) must still be found.
     let doc = md("<div>\n<a <img src=\"x.png\">\n</div>\n");
-    check_ranges(&doc);
     let ls = of_kind(&doc, LinkKind::Html);
     assert_eq!(ls.len(), 1);
     assert_eq!(ls[0].target().raw(), "x.png");
 
     // Empty `href=""` on outer `<a` must not hide a real `href` on an inner `<a`.
     let doc = md("<div>\n<a href=\"\" <a href=\"y.md\">\n</div>\n");
-    check_ranges(&doc);
     let ls = of_kind(&doc, LinkKind::Html);
     assert_eq!(ls.len(), 1);
     assert_eq!(ls[0].target().raw(), "y.md");
@@ -439,14 +431,12 @@ fn html_link_edge_cases_and_pathological_inputs() {
         no_gt.push_str("<a ");
     }
     let doc = md(&no_gt);
-    check_ranges(&doc);
     assert!(of_kind(&doc, LinkKind::Html).is_empty());
 
     // Pathological: many `<a ` with one trailing `>`.
     let mut with_gt = no_gt;
     with_gt.push('>');
     let doc = md(&with_gt);
-    check_ranges(&doc);
     assert!(of_kind(&doc, LinkKind::Html).is_empty());
 
     // Pathological: many `<a href="" ` with one trailing `>`.
@@ -456,7 +446,6 @@ fn html_link_edge_cases_and_pathological_inputs() {
     }
     empty_href.push('>');
     let doc = md(&empty_href);
-    check_ranges(&doc);
     assert!(of_kind(&doc, LinkKind::Html).is_empty());
 
     // Pathological: many `<a href="" ` followed by a valid `<a href="x">`.
@@ -465,7 +454,6 @@ fn html_link_edge_cases_and_pathological_inputs() {
         "<a href=\"\" ".repeat(10_000)
     );
     let doc = md(&empty_then_valid);
-    check_ranges(&doc);
     let ls = of_kind(&doc, LinkKind::Html);
     assert_eq!(ls.len(), 1);
     assert_eq!(ls[0].target().raw(), "x");

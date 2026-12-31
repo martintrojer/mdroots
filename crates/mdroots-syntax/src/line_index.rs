@@ -134,7 +134,7 @@ impl LineIndex {
     }
 }
 
-fn floor_char_boundary(s: &str, byte: usize) -> usize {
+pub(crate) fn floor_char_boundary(s: &str, byte: usize) -> usize {
     let mut b = byte.min(s.len());
     while !s.is_char_boundary(b) {
         b -= 1;

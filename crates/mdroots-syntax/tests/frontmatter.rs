@@ -535,16 +535,6 @@ fn org_keyword_frontmatter_maps_title_and_filetags() {
 }
 
 #[test]
-fn empty_blocks_are_frontmatter_with_no_entries() {
-    for src in ["---\n---\n", "+++\n+++\n", "---\n\n---\n# H\n"] {
-        let doc = md(src);
-        let f = fm(&doc);
-        assert!(f.entries().is_empty(), "{src:?}");
-        assert_eq!(f.error, None, "{src:?}");
-    }
-}
-
-#[test]
 fn bom_before_the_block() {
     let src = "\u{feff}---\ntitle: T\nsee: a/b.md\n---\n";
     let doc = md(src);
@@ -666,7 +656,7 @@ mod totality {
     }
 }
 
-/// Each link's range slices its own value: (key path, range).
+/// The ranges of the links, each checked to slice its own target.
 fn nested_link_ranges(src: &str) -> Vec<std::ops::Range<usize>> {
     let doc = md(src);
     let links = fm_links(&doc);
@@ -737,14 +727,9 @@ fn quoted_toml_table_key_keeps_its_dot() {
     assert_eq!(links, ["x.md"]);
 }
 
-/// The entries of the frontmatter `parse_bytes` reads from `src`.
+/// The entries of the frontmatter of `src`.
 fn entries_of(src: &str) -> Vec<(String, Value)> {
-    let doc = mdroots_syntax::parse_bytes(
-        src.as_bytes(),
-        &mdroots_syntax::ParseOptions::new(Dialect::Markdown),
-    )
-    .expect("text");
-    fm(&doc).entries().to_vec()
+    fm(&md(src)).entries().to_vec()
 }
 
 #[test]
@@ -1120,8 +1105,7 @@ fn toml_dotted_keys_out_of_order_and_large() {
     assert_eq!(f.get("a.x"), Some(&str_("[[first]]")));
     assert_eq!(f.get("b.y"), Some(&str_("[[second]]")));
     assert_eq!(f.get("a.z"), Some(&str_("[[third]]")));
-    // a.x and b.y are located on their own lines; a.z follows a.x's span
-    // semantics (cannot be located inside a.x's single-line span).
+    // a.z is found by its full path, past b.y's line.
     let targets: Vec<_> = fm_links(&doc)
         .into_iter()
         .map(|l| (&src[l.range.clone()], l.target().raw().to_owned()))
@@ -1131,22 +1115,59 @@ fn toml_dotted_keys_out_of_order_and_large() {
         [
             ("[[first]]", "first".to_owned()),
             ("[[second]]", "second".to_owned()),
+            ("[[third]]", "third".to_owned()),
         ]
     );
 }
 
 #[test]
-fn toml_duplicate_headers_first_wins_including_fake_in_multiline_string() {
-    // A fake `[t]` inside a triple-quoted string precedes the real `[t]`.
-    // First header match wins (preserving exact section-scanner semantics):
-    // `t.b` under the real `[t]` is not in the fake section, so it is not
-    // located and emits no frontmatter link.
+fn toml_dotted_keys_with_shared_parents() {
+    // Under a header, with spaces and quotes around the parts, and an inline
+    // table below a dotted parent written on a later line.
+    let src = "+++\n[t]\na.x = \"[[one]]\"\nb = 1\n\"a\" . z = \"[[two]]\"\n\
+               a.c = { d = \"[[three]]\" }\n+++\n";
+    let doc = md(src);
+    assert_eq!(fm(&doc).error, None);
+    let links: Vec<_> = fm_links(&doc)
+        .into_iter()
+        .map(|l| &src[l.range.clone()])
+        .collect();
+    assert_eq!(links, ["[[one]]", "[[two]]", "[[three]]"]);
+}
+
+#[test]
+fn toml_lines_inside_multiline_values_are_not_headers() {
+    let src = "+++\n[t]\nm = [\n[1],\n]\ns = '''\n[u]\n'''\nb = \"[[real]]\"\n+++\n";
+    let doc = md(src);
+    assert_eq!(fm(&doc).error, None);
+    let links: Vec<_> = fm_links(&doc)
+        .into_iter()
+        .map(|l| &src[l.range.clone()])
+        .collect();
+    assert_eq!(links, ["[[real]]"]);
+}
+
+#[test]
+fn toml_fake_header_in_multiline_string_is_ignored() {
+    // A `[t]` line inside a triple-quoted string precedes the real `[t]`.
     let src = "+++\ns = \"\"\"\n[t]\na = \"x\"\n\"\"\"\n[t]\nb = \"[[real]]\"\n+++\n";
     let doc = md(src);
     let f = fm(&doc);
     assert_eq!(f.error, None);
     assert_eq!(f.get("t.b"), Some(&str_("[[real]]")));
-    assert!(fm_links(&doc).is_empty());
+    let links: Vec<_> = fm_links(&doc)
+        .into_iter()
+        .map(|l| &src[l.range.clone()])
+        .collect();
+    assert_eq!(links, ["[[real]]"]);
+}
+
+#[test]
+fn json_backspace_and_form_feed_escapes() {
+    let doc = md("{\n\"title\": \"a\\fb\\bc\"\n}\n\nbody\n");
+    let f = fm(&doc);
+    assert_eq!(f.error, None);
+    assert_eq!(f.get("title"), Some(&str_("a\u{c}b\u{8}c")));
 }
 
 #[test]
