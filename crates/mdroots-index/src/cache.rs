@@ -168,10 +168,15 @@ fn probe_then_make_private(dir: &Path) -> Result<(), String> {
 }
 
 /// Create and remove [`WRITE_TEST`] in `dir`; on failure, the failed step.
+/// Every process probes the same name, so finding it already removed is
+/// success: a concurrent probe of this dir got there first.
 fn write_probe(dir: &Path) -> Result<(), (&'static str, io::Error)> {
     let file = dir.join(WRITE_TEST);
     std::fs::write(&file, b"").map_err(|e| ("not writable", e))?;
-    std::fs::remove_file(&file).map_err(|e| ("remove write test", e))
+    match std::fs::remove_file(&file) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(("remove write test", e)),
+        _ => Ok(()),
+    }
 }
 
 /// Create `path` in a shared dir such as `/var/tmp`, where another user may

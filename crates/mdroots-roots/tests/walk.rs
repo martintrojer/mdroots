@@ -3,6 +3,9 @@
 //! [Bazel](https://bazel.build), [Mercurial](https://www.mercurial-scm.org).
 //! All trees are in-memory (FakeProbe).
 
+mod common;
+
+use common::{p, strs};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,14 +29,6 @@ fn run(fake: FakeProbe, opts: &WalkOptions) -> (WalkOutcome, Counting<FakeProbe>
 
 fn run_default(fake: FakeProbe) -> (WalkOutcome, Counting<FakeProbe>) {
     run(fake, &WalkOptions::default())
-}
-
-fn p(s: &str) -> PathBuf {
-    PathBuf::from(s)
-}
-
-fn strs(v: &[&str]) -> Vec<String> {
-    v.iter().map(|s| (*s).to_owned()).collect()
 }
 
 /// `n` directories `/n/d<i>`, each holding one note.
@@ -542,9 +537,10 @@ fn pruned_dir_matches_the_prune_list() {
 fn one_slow_listing_never_rate_aborts() {
     // A single listing slower than the whole rate window (a loaded machine)
     // is not evidence of a slow filesystem.
-    let slow = wide(2).read_dir_cost(ROOT, Duration::from_millis(150));
+    // Enough dirs to reach the rate check; only the wall budget stops it.
+    let slow = wide(60).read_dir_cost(ROOT, Duration::from_millis(150));
     let (out, _) = run_default(slow);
-    assert_eq!(out.abort, None);
+    assert_eq!(out.abort, Some(Abort::Wall));
 }
 
 #[test]
@@ -577,4 +573,86 @@ fn non_utf8_dir_is_descended() {
     // stays out of the (String) note list rather than being listed lossily.
     assert_eq!(out.stats.files, 2);
     assert_eq!(out.md, strs(&["a.md"]));
+}
+
+#[test]
+fn over_cap_mdrootsignore_prunes_its_dir() {
+    // The climb treats an ignore file it cannot read as ignoring everything;
+    // a walk from a parent must not index what the climb refuses.
+    let big = "x\n".repeat(200_000);
+    let fake = FakeProbe::new()
+        .file("/n/a.md", "")
+        .file("/n/secret/.mdrootsignore", big)
+        .file("/n/secret/s.md", "");
+    let (out, probe) = run_default(fake);
+    assert_eq!(out.md, strs(&["a.md"]));
+    assert_eq!(probe.read_dir_count(&p("/n/secret")), 0);
+}
+
+/// Reads of a `.mdrootsignore` succeed once, then are refused.
+struct ReadOnce {
+    inner: FakeProbe,
+    read: Mutex<bool>,
+}
+
+impl Probe for ReadOnce {
+    fn stat(&self, p: &Path) -> io::Result<FsStat> {
+        self.inner.stat(p)
+    }
+    fn lstat(&self, p: &Path) -> io::Result<FsStat> {
+        self.inner.lstat(p)
+    }
+    fn mount(&self, p: &Path) -> io::Result<MountInfo> {
+        Probe::mount(&self.inner, p)
+    }
+    fn read_dir(&self, p: &Path) -> io::Result<Vec<(OsString, FsStat)>> {
+        self.inner.read_dir(p)
+    }
+    fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+        self.inner.read_link(p)
+    }
+    fn read_small(&self, p: &Path, cap: usize) -> io::Result<Vec<u8>> {
+        if p.ends_with(".mdrootsignore")
+            && std::mem::replace(&mut *self.read.lock().expect("lock"), true)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.inner.read_small(p, cap)
+    }
+    fn read_prefix(&self, p: &Path, n: usize) -> io::Result<Vec<u8>> {
+        self.inner.read_prefix(p, n)
+    }
+    fn volume_id(&self, p: &Path) -> io::Result<String> {
+        self.inner.volume_id(p)
+    }
+    fn home(&self) -> Option<PathBuf> {
+        Probe::home(&self.inner)
+    }
+    fn now(&self) -> Duration {
+        self.inner.now()
+    }
+}
+
+#[test]
+fn mdrootsignore_rules_survive_a_failing_second_read() {
+    // A second read that fails must not leave the directory walked without
+    // its rules, for the root or a subdirectory.
+    for dir in [ROOT.to_owned(), format!("{ROOT}/sub")] {
+        let probe = ReadOnce {
+            inner: FakeProbe::new()
+                .dir(ROOT)
+                .file(format!("{dir}/.mdrootsignore"), "drop.md\n")
+                .file(format!("{dir}/drop.md"), "")
+                .file(format!("{dir}/keep.md"), ""),
+            read: Mutex::new(false),
+        };
+        let out = walk(
+            &probe,
+            Path::new(ROOT),
+            &WalkOptions::default(),
+            &Cancel::new(),
+        );
+        assert_eq!(out.md.len(), 1, "{dir}: {:?}", out.md);
+        assert!(out.md[0].ends_with("keep.md"), "{dir}: {:?}", out.md);
+    }
 }

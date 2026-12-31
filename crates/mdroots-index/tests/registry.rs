@@ -65,7 +65,7 @@ fn fresh() -> (TempDir, SqliteRegistry) {
     (tmp, reg)
 }
 
-// ---------------------------------------------------------------- lookup
+// lookup
 
 #[test]
 fn lookup_is_component_wise() {
@@ -77,7 +77,7 @@ fn lookup_is_component_wise() {
     assert_eq!(found(&reg, "/a/x.md"), None);
 }
 
-// ---------------------------------------------------------------- overlap
+// overlap
 
 #[test]
 fn overlap_rejected_both_ways() {
@@ -231,7 +231,7 @@ fn non_utf8_path_is_rejected_as_overlap() {
     assert!(reg.all().is_empty());
 }
 
-// ---------------------------------------------------------------- round trip
+// round trip
 
 #[test]
 fn every_field_round_trips() {
@@ -306,7 +306,7 @@ fn rows_with_unknown_values_are_skipped() {
     assert_eq!(found(&reg, "/future/a.md"), None);
 }
 
-// ---------------------------------------------------------------- db_file
+// db_file
 
 #[test]
 fn db_file_is_set_and_survives_update() {
@@ -327,7 +327,7 @@ fn db_file_is_set_and_survives_update() {
     assert_eq!(reg.db_file("nope"), None);
 }
 
-// ---------------------------------------------------------------- lookup_valid / detect_move
+// lookup_valid / detect_move
 
 #[test]
 fn lookup_valid_works_over_sqlite() {
@@ -373,7 +373,7 @@ fn detect_move_keeps_root_id() {
     assert_eq!(reg.all().len(), 1);
 }
 
-// ---------------------------------------------------------------- persistence / sharing
+// persistence / sharing
 
 #[test]
 fn rows_persist_across_reopen() {

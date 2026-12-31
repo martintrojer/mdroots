@@ -268,6 +268,8 @@ pub fn gc(cache: &Path, now_ms: u64, opts: GcOptions) -> Result<Option<GcReport>
     }
     report.deleted.sort();
     report.skipped_busy.sort();
+    // Both passes may have found the same root busy.
+    report.skipped_busy.dedup();
     Ok(Some(report))
 }
 

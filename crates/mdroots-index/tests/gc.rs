@@ -199,6 +199,22 @@ fn skips_a_root_whose_open_lock_is_held() {
 }
 
 #[test]
+fn a_busy_root_over_budget_is_reported_once() {
+    // Stale and over budget: both passes try to delete it.
+    let c = Cache::new();
+    let aged = c.root("aged", NOW - 40 * DAY_MS, 10);
+    let db = c.roots().join(format!("{aged}.v{SCHEMA}.db"));
+    let _held = RootLocks::acquire(&c.roots(), &format!("{aged}.v{SCHEMA}")).unwrap();
+    let r = c
+        .gc(GcOptions {
+            budget_bytes: 1,
+            ..forced()
+        })
+        .unwrap();
+    assert_eq!(r.skipped_busy, [db]);
+}
+
+#[test]
 fn runs_at_most_daily_per_cache_dir() {
     let c = Cache::new();
     let id = c.root("r", NOW, 10);
@@ -240,10 +256,12 @@ fn over_budget_deletes_least_recently_seen_roots_first() {
 #[test]
 fn never_follows_symlinks() {
     let c = Cache::new();
-    let outside = c.tmp.path().join("outside.v1.db");
+    let outside = c.tmp.path().join("outside.db");
     fs::write(&outside, b"keep").unwrap();
     fs::create_dir_all(c.roots()).unwrap();
-    std::os::unix::fs::symlink(&outside, c.roots().join("00aa.v1.db")).unwrap();
+    // Named as a DB with no registry row: a followed link would be deleted.
+    let link = c.roots().join(format!("00aa.v{SCHEMA}.db"));
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
     let r = c.gc(forced()).unwrap();
     assert!(r.deleted.is_empty(), "{r:?}");
     assert_eq!(fs::read(&outside).unwrap(), b"keep");

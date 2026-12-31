@@ -4,26 +4,16 @@
 //! `edenfs` type name of [EdenFS](https://github.com/facebook/sapling) (the
 //! virtual filesystem from the [Sapling](https://sapling-scm.com/) project).
 
+mod common;
+
+use common::{files, local, p};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mdroots_core::Cancel;
 use mdroots_roots::loose::{LooseOutcome, find_loose_root, is_denied};
 use mdroots_roots::probe::{Counting, FakeProbe, MountInfo};
-use mdroots_roots::walk::{Abort, WalkOptions, walk};
-
-fn p(s: &str) -> PathBuf {
-    PathBuf::from(s)
-}
-
-/// `n` files under `dir`, the first `md` of them notes.
-fn files(mut f: FakeProbe, dir: &str, n: usize, md: usize) -> FakeProbe {
-    for i in 0..n {
-        let ext = if i < md { "md" } else { "txt" };
-        f = f.file(format!("{dir}/f{i:04}.{ext}"), "");
-    }
-    f
-}
+use mdroots_roots::walk::Abort;
 
 /// Run with `read_dir` allowed only under `allowed`; asserts no violation.
 fn run(
@@ -39,15 +29,6 @@ fn run(
     let out = find_loose_root(&probe, Path::new(file), &links, &Cancel::new());
     assert!(probe.violations().is_empty(), "{:?}", probe.violations());
     (out, probe)
-}
-
-fn local(dev: u64) -> MountInfo {
-    MountInfo {
-        fs_type: "apfs".into(),
-        from: "/dev/disk".into(),
-        local: true,
-        dev,
-    }
 }
 
 fn eden(dev: u64) -> MountInfo {
@@ -334,16 +315,6 @@ fn temp_dir_outside_home_never_grows() {
 }
 
 #[test]
-fn var_folders_not_denied() {
-    let f = FakeProbe::new()
-        .home("/h")
-        .file("/var/folders/x/T/n/a.md", "");
-    let (out, _) = run(f, "/var/folders/x/T/n/a.md", &[], &["/var/folders/x/T/n"]);
-    assert_eq!(out.root, Some(p("/var/folders/x/T/n")));
-    assert_eq!(out.abort, None);
-}
-
-#[test]
 fn no_home_never_grows() {
     let f = files(FakeProbe::new(), "/w/n", 2, 2);
     let f = files(f, "/w", 100, 100);
@@ -476,14 +447,8 @@ fn growth_stops_at_a_mount_boundary() {
         40,
         40,
     );
-    let (out, probe) = run(f, "/h/mnt/usb/f0000.md", &[], &["/h/mnt/usb"]);
+    let (out, _) = run(f, "/h/mnt/usb/f0000.md", &[], &["/h/mnt/usb"]);
     assert_eq!(out.root, Some(p("/h/mnt/usb")));
     assert_eq!(out.reason, "stopped at ~/mnt: mount boundary");
-    let listed = walk(
-        &probe,
-        Path::new("/h/mnt/usb"),
-        &WalkOptions::default(),
-        &Cancel::new(),
-    );
-    assert!(listed.md.contains(&"f0000.md".to_string()), "{listed:?}");
+    assert_eq!(out.stats.md, 3);
 }

@@ -74,18 +74,15 @@ impl<P: Probe> Probe for StatLog<P> {
 
 type Probed = StatLog<Counting<FakeProbe>>;
 
-/// Wrap `fake` so every `read_dir` is a violation and every stat is logged.
+/// Wrap `fake` so every `read_dir` is counted and every stat is logged.
 fn probed(fake: FakeProbe) -> Probed {
-    let c = Counting::new(fake);
-    c.forbid_read_dir_outside(&[]);
-    StatLog::new(c)
+    StatLog::new(Counting::new(fake))
 }
 
 fn run(p: &Probed, start: &str, folders: &[&str]) -> Climb {
     let folders: Vec<PathBuf> = folders.iter().map(PathBuf::from).collect();
     let c = climb(p, Path::new(start), &folders);
     assert_eq!(p.inner.read_dir_total(), 0, "read_dir called");
-    assert!(p.inner.violations().is_empty());
     c
 }
 
@@ -93,7 +90,6 @@ fn run(p: &Probed, start: &str, folders: &[&str]) -> Climb {
 fn at(p: &Probed, dir: &str) -> Vec<FoundMarker> {
     let m = markers_at(p, Path::new(dir));
     assert_eq!(p.inner.read_dir_total(), 0, "read_dir called");
-    assert!(p.inner.violations().is_empty());
     m
 }
 

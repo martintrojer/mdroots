@@ -279,9 +279,6 @@ impl IndexDb {
     /// [`rows`](Self::rows)). Missing paths are omitted; duplicates in
     /// `paths` return at most one row.
     pub fn rows_for_paths(&self, paths: &[String]) -> Result<Vec<FileRow>, Error> {
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
         let mut unique: Vec<&str> = paths.iter().map(String::as_str).collect();
         unique.sort_unstable();
         unique.dedup();
@@ -301,14 +298,9 @@ impl IndexDb {
         let mut out = Vec::with_capacity(unique.len());
         for chunk in unique.chunks(PATH_LOOKUP_CHUNK) {
             let mut sql = String::from(
-                "SELECT path, ino, ctime_ns, mtime_ns, size, content FROM files WHERE path IN (",
+                "SELECT path, ino, ctime_ns, mtime_ns, size, content FROM files WHERE path IN (?",
             );
-            for i in 0..chunk.len() {
-                if i > 0 {
-                    sql.push(',');
-                }
-                sql.push('?');
-            }
+            sql.extend(std::iter::repeat_n(",?", chunk.len() - 1));
             sql.push(')');
             let mut st = self.conn.prepare(&sql).map_err(sql_err)?;
             let rows = st

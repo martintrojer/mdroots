@@ -203,7 +203,8 @@ fn std_probe_mount_and_volume_id() -> io::Result<()> {
     assert_eq!(a, p.volume_id(t.path())?);
     assert!(a.starts_with("dev:"), "{a}");
     let t0 = p.now();
-    assert!(p.now() >= t0);
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    assert!(p.now() > t0, "the clock advances");
     Ok(())
 }
 
