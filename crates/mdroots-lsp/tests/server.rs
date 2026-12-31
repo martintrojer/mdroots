@@ -997,8 +997,8 @@ fn completion_from_a_subdirectory_resolves_to_the_chosen_note() {
     let goto = |c: &mut Client, version: i32, link: &str| -> String {
         c.change(&uri, version, link);
         let r = ok(c.request("textDocument/definition", at(&uri, 0, 2)));
-        let u = percent_decode(r[0]["uri"].as_str().unwrap_or_default());
-        u.strip_prefix(&v.uri("")).unwrap_or(&u).to_owned()
+        let raw = r[0]["uri"].as_str().unwrap_or_default();
+        percent_decode(raw.strip_prefix(&v.uri("")).unwrap_or(raw))
     };
     let notes = items(&mut c, "[[du");
     let paths = items(&mut c, "[x](a");
@@ -2055,7 +2055,7 @@ fn no_extract_for_empty_selections_other_kinds_or_unknown_files() {
         code_action(&mut c, &uri, range(0, 0, 2, 3), Some("quickfix")),
         json!([])
     );
-    let none = format!("file://{}/nowhere/x.md", v.dir.display());
+    let none = v.uri("nowhere/x.md");
     assert_eq!(
         code_action(&mut c, &none, range(0, 0, 0, 1), None),
         json!([])
@@ -2513,7 +2513,7 @@ fn document_links_carry_ranges_and_target_uris() {
     let proj = fs::canonicalize(tmp.path()).unwrap().join("proj");
     fs::create_dir_all(proj.join("src")).unwrap();
     fs::write(proj.join("src/main.rs"), "fn main() {}\n").unwrap();
-    let file = |p: &Path| format!("file://{}", p.display());
+    let file = |p: &Path| file_uri(p);
     for (caps, wiki, md) in [
         (UTF8, range(2, 3, 2, 8), range(2, 13, 2, 26)),
         ("{}", range(2, 2, 2, 7), range(2, 12, 2, 25)),
