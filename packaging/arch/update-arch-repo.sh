@@ -73,7 +73,7 @@ for pkg_file in "$@"; do
   # Remove older versions of the same package in this arch dir.
   for existing in "$dest_dir"/"${pkgname}"-*.pkg.tar.zst; do
     [ -f "$existing" ] || continue
-    ex_name=$(pkginfo "$existing" pkgname)
+    ex_name=$(pkginfo "$existing" pkgname 2>/dev/null || true)
     if [ "$ex_name" = "$pkgname" ]; then
       rm -f "$existing" "${existing}.sig"
     fi
