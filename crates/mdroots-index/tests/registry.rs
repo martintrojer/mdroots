@@ -401,6 +401,11 @@ fn open_waits_for_a_writer_before_switching_to_wal() {
     });
     SqliteRegistry::open(&p).unwrap();
     release.join().unwrap();
+    let check = rusqlite::Connection::open(&p).unwrap();
+    let mode: String = check
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert!(mode.eq_ignore_ascii_case("wal"), "journal_mode={mode}");
 }
 
 #[test]

@@ -199,7 +199,7 @@ fn timed<P: Probe>(
     let before = probe.read_dir_total();
     let (t, c) = (Instant::now(), thread_cpu());
     let d = discover(probe, reg, en, file, &opts(), &Cancel::new());
-    let (el, cpu) = (t.elapsed(), thread_cpu() - c);
+    let (el, cpu) = (t.elapsed(), thread_cpu().saturating_sub(c));
     println!(
         "fixture {name}: {} [{} read_dir, {:.1} ms, {:.1} ms CPU]",
         explain(&d),
@@ -207,9 +207,11 @@ fn timed<P: Probe>(
         el.as_secs_f64() * 1000.0,
         cpu.as_secs_f64() * 1000.0
     );
-    let wall_limit = match std::env::var_os("CI") {
-        Some(_) => Duration::from_secs(1),
-        None => Duration::from_secs(10),
+    let in_ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
+    let wall_limit = if in_ci {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(10)
     };
     assert!(
         cpu < Duration::from_secs(1) && el < wall_limit,

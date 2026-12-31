@@ -144,11 +144,12 @@ pub(crate) fn enter_wal(conn: &Connection) -> rusqlite::Result<()> {
     let mut pause = Duration::from_millis(1);
     loop {
         match attempt() {
-            Err(e)
-                if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
-                    && Instant::now() < deadline =>
-            {
-                std::thread::sleep(pause);
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(e);
+                }
+                std::thread::sleep(pause.min(remaining));
                 pause = (pause * 2).min(Duration::from_millis(50));
             }
             done => return done,

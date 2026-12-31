@@ -66,7 +66,7 @@ fn projects(tarball: bool) -> FakeProbe {
 
 #[test]
 fn spec_example_scratch_not_grown() {
-    // With and without the 490-md tarball dir beside `scratch`.
+    // With and without the 490-file tarball dir beside `scratch`.
     for (tarball, reason) in [
         (
             true,
