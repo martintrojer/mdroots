@@ -349,6 +349,7 @@ fn org_notes_get_link_repair_but_no_anchor_fix() {
         apply(a, "/v/a.org", &f[0].edit),
         "[[file:missing.org][M]] [[file:b.org::*Intr]]\n"
     );
+    assert_eq!(f[1].edit.create[0].0, p("/v/missin.org"));
     assert!(fixes(&w, "/v/a.org", at(a, "[[file:b.org::*Intr]]")).is_empty());
 }
 
@@ -529,12 +530,6 @@ fn org_link_in_a_markdown_note_drops_the_file_scheme() {
         f[1].edit.create,
         [(p("/v/missin.org"), "# missin\n".to_owned())]
     );
-    // Control: the same link in an Org note.
-    let w = ws(&[("/v/a.org", a), ("/v/missing.org", "* Missing\n")]);
-    let f = fixes(&w, "/v/a.org", 0..a.len());
-    assert_eq!(titles(&f), ["Change to Missing", "Create note missin.org"]);
-    assert_eq!(apply(a, "/v/a.org", &f[0].edit), "[[file:missing.org][M]]");
-    assert_eq!(f[1].edit.create[0].0, p("/v/missin.org"));
 }
 
 /// The conversion fixes for the link `needle` in `a` (`/v/a.md`), each
@@ -574,47 +569,25 @@ fn wiki_to_markdown_keeps_label_and_anchor() {
 
 #[test]
 fn markdown_to_wiki_keeps_the_label_unless_it_is_the_target() {
-    let a = "[Bee note](b.md) [b](b.md) [x](b.md#part-two)\n";
+    // Formatting at the label's edges stays; an empty label is dropped.
+    let a = "[Bee note](b.md) [b](b.md) [x](b.md#part-two)\n\
+             [pre **Bee**](b.md) [*x*](b.md) [](b.md)\n";
     let w = ws(&[("/v/a.md", a), BEE]);
     let wiki = "Convert to wiki link".to_owned();
-    assert_eq!(
-        converted(&w, a, "[Bee note](b.md)"),
-        [(
-            wiki.clone(),
-            a.replace("[Bee note](b.md)", "[[b|Bee note]]")
-        )]
-    );
-    assert_eq!(
-        converted(&w, a, "[b](b.md)"),
-        [(wiki.clone(), a.replace("[b](b.md)", "[[b]]"))]
-    );
-    assert_eq!(
-        converted(&w, a, "[x](b.md#part-two)"),
-        [(wiki, a.replace("[x](b.md#part-two)", "[[b#part-two|x]]"))]
-    );
-}
-
-#[test]
-fn markdown_to_wiki_keeps_formatting_at_the_label_edges() {
-    let a = "[pre **Bee**](b.md) [*x*](b.md) [](b.md)\n";
-    let w = ws(&[("/v/a.md", a), BEE]);
-    let wiki = "Convert to wiki link".to_owned();
-    assert_eq!(
-        converted(&w, a, "[pre **Bee**](b.md)"),
-        [(
-            wiki.clone(),
-            a.replace("[pre **Bee**](b.md)", "[[b|pre **Bee**]]")
-        )]
-    );
-    assert_eq!(
-        converted(&w, a, "[*x*](b.md)"),
-        [(wiki.clone(), a.replace("[*x*](b.md)", "[[b|*x*]]"))]
-    );
-    // An empty label is dropped.
-    assert_eq!(
-        converted(&w, a, "[](b.md)"),
-        [(wiki, a.replace("[](b.md)", "[[b]]"))]
-    );
+    for (link, new) in [
+        ("[Bee note](b.md)", "[[b|Bee note]]"),
+        ("[b](b.md)", "[[b]]"),
+        ("[x](b.md#part-two)", "[[b#part-two|x]]"),
+        ("[pre **Bee**](b.md)", "[[b|pre **Bee**]]"),
+        ("[*x*](b.md)", "[[b|*x*]]"),
+        ("[](b.md)", "[[b]]"),
+    ] {
+        assert_eq!(
+            converted(&w, a, link),
+            [(wiki.clone(), a.replace(link, new))],
+            "{link}"
+        );
+    }
 }
 
 #[test]

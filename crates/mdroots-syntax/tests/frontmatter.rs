@@ -42,7 +42,7 @@ fn tag_names(doc: &Document) -> Vec<String> {
 
 #[test]
 fn yaml_scalars_lists_null_and_nested_maps_flatten() {
-    let src = "---\ntitle: Hello\ncount: 007\nflag: True\ntags: [a, b]\n\
+    let src = "---\ntitle: Hello\ncount: 007\nflag: True\nhex: 0x1F\ntags: [a, b]\n\
                authors:\n  - Ann\n  - Bob\nnothing: ~\nalso: null\nempty:\n\
                meta:\n  a: 1\n  inner:\n    b: x\n---\nbody\n";
     let doc = md(src);
@@ -55,6 +55,7 @@ fn yaml_scalars_lists_null_and_nested_maps_flatten() {
             ("title".into(), str_("Hello")),
             ("count".into(), str_("007")),
             ("flag".into(), str_("True")),
+            ("hex".into(), str_("0x1F")),
             ("tags".into(), list(&["a", "b"])),
             ("authors".into(), list(&["Ann", "Bob"])),
             ("nothing".into(), Value::Null),
@@ -243,6 +244,7 @@ fn valid_entries_survive_an_unrelated_broken_line() {
     let f = fm(&doc);
     assert!(f.error.is_some());
     assert_eq!(f.title(), Some("X"));
+    assert_eq!(f.get("author"), Some(&str_("Y")));
     assert_eq!(f.tags(), ["a", "b"]);
     assert_eq!(fm_links(&doc).len(), 1);
 }
@@ -545,10 +547,25 @@ fn bom_before_the_block() {
 
 #[test]
 fn duplicate_keys_kept_in_order_first_wins_for_accessors() {
-    let doc = md("---\nid: one\nb: 2\nid: two\n---\n");
-    let keys: Vec<&str> = fm(&doc).entries().iter().map(|(k, _)| k.as_str()).collect();
-    assert_eq!(keys, ["id", "b", "id"]);
-    assert_eq!(fm(&doc).id(), Some("one"));
+    let src = "---\nid: one\nb: 2\nid: two\n---\n";
+    let doc = md(src);
+    let f = fm(&doc);
+    assert!(f.parsed());
+    assert_eq!(
+        f.entries(),
+        [
+            ("id".into(), str_("one")),
+            ("b".into(), str_("2")),
+            ("id".into(), str_("two")),
+        ]
+    );
+    let lines: Vec<&str> = doc
+        .frontmatter_fields()
+        .iter()
+        .map(|f| &src[f.range.clone()])
+        .collect();
+    assert_eq!(lines, ["id: one", "b: 2", "id: two"]);
+    assert_eq!(f.id(), Some("one"));
 }
 
 /// A research-notes shaped example (written by hand).
@@ -734,13 +751,15 @@ fn entries_of(src: &str) -> Vec<(String, Value)> {
 
 #[test]
 fn block_scalars_are_one_line_of_text() {
-    let src = "---\ndesc: |\n  a: b\n  c\nlist: >\n  - a\n  - b\nz: 1\n---\n\nbody\n";
+    let src = "---\ndesc: |\n  a: b\n  c\nlist: >\n  - a\n  - b\nz: 1\n\
+               tags:\n- a\n- b\n---\n\nbody\n";
     assert_eq!(
         entries_of(src),
         [
             ("desc".into(), str_("a: b c")),
             ("list".into(), str_("- a - b")),
             ("z".into(), str_("1")),
+            ("tags".into(), list(&["a", "b"])),
         ]
     );
 }
@@ -893,8 +912,15 @@ fn toml_fields_table_and_dotted_key() {
             ("t", "{…}".into(), &src[inner.clone()]),
         ]
     );
+    let keys = |f: &Field| {
+        children(f)
+            .iter()
+            .map(|c| c.key.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&doc.frontmatter_fields()[0]), ["b"]);
     let t = &doc.frontmatter_fields()[1];
-    assert_eq!(children(t)[0].key, "k");
+    assert_eq!(keys(t), ["k"]);
     assert_eq!(children(t)[0].range, inner);
     // A table next to scanned keys: the scan's lines where a key matches.
     let src = "+++\ntitle = \"T\"\n[extra]\nk = 1\n+++\n";
@@ -950,6 +976,8 @@ fn unparsed_and_blank_blocks() {
     for src in [
         "---\njust some text\nmore text\n---\n",
         "---\n# only a comment\n---\n",
+        "+++\njust some text\nmore text\n+++\n",
+        "+++\n# a comment\n# another\n+++\n",
     ] {
         let doc = md(src);
         let f = fm(&doc);

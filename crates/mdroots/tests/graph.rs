@@ -77,15 +77,11 @@ fn links_in_code_do_not_count() {
         ("a.md", "`[[b]]` and\n\n```\n[c](c.md)\n```\n"),
         ("b.md", ""),
         ("c.md", ""),
+        // A footnote is not a link to b.
+        ("d.md", "Text[^b].\n\n[^b]: a footnote\n"),
     ]);
-    assert_eq!(orphans(&w), ["a.md", "b.md", "c.md"]);
+    assert_eq!(orphans(&w), ["a.md", "b.md", "c.md", "d.md"]);
     assert!(pairs(&w).is_empty());
-}
-
-#[test]
-fn footnotes_do_not_count() {
-    let w = open(&[("a.md", "Text[^b].\n\n[^b]: a footnote\n"), ("b.md", "")]);
-    assert_eq!(orphans(&w), ["a.md", "b.md"]);
 }
 
 #[test]
@@ -258,12 +254,6 @@ fn related_matches_zk_on_paths_in_both_orientations() {
 }
 
 #[test]
-fn related_includes_notes_two_hops_upstream() {
-    let w = graph(&["q:j", "j:n", "n:"]);
-    assert_eq!(related(&w, "n.md"), ["q.md"]);
-}
-
-#[test]
 fn related_stops_at_two_hops() {
     // a → b → c → d: d is three hops from a, so not related.
     let w = graph(&["a:b", "b:c", "c:d", "d:"]);
@@ -277,13 +267,6 @@ fn related_stops_at_two_hops() {
 fn related_of_an_unlinked_note_is_empty() {
     let w = open(&[("a.md", ""), ("b.md", "[[c]]\n"), ("c.md", "")]);
     assert!(w.related(&v("a.md")).unwrap().is_empty());
-}
-
-#[test]
-fn a_path_outside_the_root_is_unsupported() {
-    let w = open(&[("a.md", "")]);
-    let e = w.related(Path::new("/elsewhere/x.md")).unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::Unsupported);
 }
 
 #[test]

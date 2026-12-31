@@ -2390,23 +2390,6 @@ mod tests {
     }
 
     #[test]
-    fn yaml_block_scalar_and_compact_list() {
-        let src = "desc: >\n  one\n  two\ntags:\n- a\n- b\n";
-        let fm = parse(src, FmKind::Yaml);
-        assert_eq!(kv(&fm), [("desc", s("one two")), ("tags", l(&["a", "b"]))]);
-    }
-
-    #[test]
-    fn broken_yaml_bad_indentation() {
-        let fm = parse("title: X\n author: Y\ntags: [a]\n", FmKind::Yaml);
-        assert!(fm.error.is_some());
-        assert_eq!(
-            kv(&fm),
-            [("title", s("X")), ("author", s("Y")), ("tags", l(&["a"]))]
-        );
-    }
-
-    #[test]
     fn broken_yaml_tab() {
         let fm = parse("tags:\n\t- a\n\t- b\ntitle: T\n", FmKind::Yaml);
         assert_eq!(kv(&fm), [("tags", l(&["a", "b"])), ("title", s("T"))]);
@@ -2464,16 +2447,6 @@ mod tests {
     }
 
     #[test]
-    fn broken_yaml_duplicate_key() {
-        let src = "a: 1\nb: 2\na: 3\n";
-        let fm = parse(src, FmKind::Yaml);
-        assert!(fm.parsed);
-        assert_eq!(kv(&fm), [("a", s("1")), ("b", s("2")), ("a", s("3"))]);
-        let lines: Vec<&str> = fm.entries.iter().map(|e| &src[e.src.clone()]).collect();
-        assert_eq!(lines, ["a: 1", "b: 2", "a: 3"]);
-    }
-
-    #[test]
     fn non_string_yaml_keys_keep_their_source_text_and_lines() {
         let src = "1.10: y\n007: z\nnull: x\n~: n\ntags:\n  - a\n";
         let fm = parse(src, FmKind::Yaml);
@@ -2492,24 +2465,6 @@ mod tests {
             lines,
             ["1.10: y", "007: z", "null: x", "~: n", "tags:\n  - a"]
         );
-    }
-
-    #[test]
-    fn scalars_stay_as_written() {
-        let fm = parse("a: 007\nb: 0x1F\nc: True\n", FmKind::Yaml);
-        assert_eq!(
-            kv(&fm),
-            [("a", s("007")), ("b", s("0x1F")), ("c", s("True"))]
-        );
-    }
-
-    #[test]
-    fn toml_tables_and_dotted_keys_use_the_parser_keys() {
-        let fm = parse("a.b = 1\n[t]\nk = 2\n", FmKind::Toml);
-        let keys: Vec<_> = fm.entries.iter().map(|e| e.key.as_str()).collect();
-        assert_eq!(keys, ["a", "t"]);
-        assert_eq!(map_keys(&fm.entries[0].value), Some(vec!["b"]));
-        assert_eq!(map_keys(&fm.entries[1].value), Some(vec!["k"]));
     }
 
     #[test]
@@ -2546,17 +2501,6 @@ mod tests {
             assert!(fm.parsed);
             assert!(fm.entries.is_empty());
             assert!(parse("\n  \n", kind).parsed);
-        }
-    }
-
-    #[test]
-    fn only_comments_or_stray_text_is_unparsed() {
-        for src in ["# a comment\n# another\n", "just some text\nmore text\n"] {
-            for kind in [FmKind::Yaml, FmKind::Toml] {
-                let fm = parse(src, kind);
-                assert!(!fm.parsed, "{src:?} {kind:?}");
-                assert!(fm.entries.is_empty());
-            }
         }
     }
 
@@ -2864,21 +2808,6 @@ mod tests {
         // The loser's index is its entry's, whatever its spelling shares.
         let c = collisions("---\nTitle: TBD\nTitle: A\ntitle: B\n---\n");
         assert_eq!(c, [(1, "title".into(), "title")]);
-    }
-
-    #[test]
-    fn org_filetags_and_title_map_to_standard_keys() {
-        let fm = Frontmatter::from_entries(
-            FrontmatterFormat::OrgKeywords,
-            0..0,
-            vec![
-                ("title".into(), Value::Str("T".into())),
-                ("filetags".into(), Value::Str(":a:b:".into())),
-            ],
-            None,
-        );
-        assert_eq!(fm.title(), Some("T"));
-        assert_eq!(fm.tags(), ["a", "b"]);
     }
 
     /// A parsed document keeps no fields: they are built on first use,

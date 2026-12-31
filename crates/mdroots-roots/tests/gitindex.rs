@@ -112,35 +112,20 @@ fn check_matches_ls_files(root: &Path, version: u32) {
 }
 
 #[test]
-fn version2_matches_ls_files() {
+fn versions_2_to_4_match_ls_files() {
     if !have_git() {
         return;
     }
-    let (_t, root) = repo();
-    git(&root, &["update-index", "--index-version", "2"]);
-    check_matches_ls_files(&root, 2);
-}
-
-#[test]
-fn version3_matches_ls_files() {
-    if !have_git() {
-        return;
+    for version in [2, 3, 4] {
+        let (_t, root) = repo();
+        if version == 3 {
+            // v3 is only written when an entry carries an extended flag.
+            git(&root, &["update-index", "--skip-worktree", "notes/a.md"]);
+        }
+        let v = version.to_string();
+        git(&root, &["update-index", "--index-version", &v]);
+        check_matches_ls_files(&root, version);
     }
-    let (_t, root) = repo();
-    // v3 is only written when an entry carries an extended flag.
-    git(&root, &["update-index", "--skip-worktree", "notes/a.md"]);
-    git(&root, &["update-index", "--index-version", "3"]);
-    check_matches_ls_files(&root, 3);
-}
-
-#[test]
-fn version4_matches_ls_files() {
-    if !have_git() {
-        return;
-    }
-    let (_t, root) = repo();
-    git(&root, &["update-index", "--index-version", "4"]);
-    check_matches_ls_files(&root, 4);
 }
 
 #[test]

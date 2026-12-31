@@ -66,38 +66,32 @@ fn projects(tarball: bool) -> FakeProbe {
 
 #[test]
 fn spec_example_scratch_not_grown() {
-    let (out, probe) = run(
-        projects(true),
-        "/h/projects/scratch/f0000.md",
-        &[],
-        &["/h/projects"],
-    );
-    assert_eq!(out.root, Some(p("/h/projects/scratch")));
-    assert_eq!(
-        out.reason,
-        "loose root rejected at ~/projects: 4 md (< 20), adds 2 md (<= 2 in child)"
-    );
-    assert_eq!((out.stats.md, out.stats.files), (2, 10));
-    assert_eq!(out.abort, None);
-    // Repos are pruned, never listed; scratch is listed once (not re-walked).
-    assert_eq!(probe.read_dir_count(Path::new("/h/projects/repo00")), 0);
-    assert_eq!(probe.read_dir_count(Path::new("/h/projects/scratch")), 1);
-    assert_eq!(probe.read_dir_count(Path::new("/h")), 0);
-}
-
-#[test]
-fn spec_example_without_tarball_still_rejected() {
-    let (out, _) = run(
-        projects(false),
-        "/h/projects/scratch/f0000.md",
-        &[],
-        &["/h/projects"],
-    );
-    assert_eq!(out.root, Some(p("/h/projects/scratch")));
-    assert_eq!(
-        out.reason,
-        "loose root rejected at ~/projects: 3 md (< 20), adds 1 md (<= 2 in child)"
-    );
+    // With and without the 490-file tarball dir beside `scratch`.
+    for (tarball, reason) in [
+        (
+            true,
+            "loose root rejected at ~/projects: 4 md (< 20), adds 2 md (<= 2 in child)",
+        ),
+        (
+            false,
+            "loose root rejected at ~/projects: 3 md (< 20), adds 1 md (<= 2 in child)",
+        ),
+    ] {
+        let (out, probe) = run(
+            projects(tarball),
+            "/h/projects/scratch/f0000.md",
+            &[],
+            &["/h/projects"],
+        );
+        assert_eq!(out.root, Some(p("/h/projects/scratch")));
+        assert_eq!(out.reason, reason);
+        assert_eq!((out.stats.md, out.stats.files), (2, 10));
+        assert_eq!(out.abort, None);
+        // Repos are pruned, never listed; scratch is listed once (not re-walked).
+        assert_eq!(probe.read_dir_count(Path::new("/h/projects/repo00")), 0);
+        assert_eq!(probe.read_dir_count(Path::new("/h/projects/scratch")), 1);
+        assert_eq!(probe.read_dir_count(Path::new("/h")), 0);
+    }
 }
 
 #[test]

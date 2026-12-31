@@ -36,13 +36,18 @@ fn picks_xdg_cache_home_when_local() {
 
 #[test]
 fn existing_dir_is_reset_to_0700() {
-    let tmp = tempfile::tempdir().unwrap();
-    let e = env(tmp.path());
-    let want = tmp.path().join("xdg/mdroots");
-    std::fs::create_dir_all(&want).unwrap();
-    std::fs::set_permissions(&want, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(cache_dir(&StdProbe, &e).unwrap().path, want);
-    assert_eq!(mode(&want), 0o700);
+    // Open to others (0755), or with every bit stripped by its owner (0000).
+    for initial in [0o755, 0o000] {
+        let tmp = tempfile::tempdir().unwrap();
+        let e = env(tmp.path());
+        let want = tmp.path().join("xdg/mdroots");
+        std::fs::create_dir_all(&want).unwrap();
+        let _guard = RestorePerms(want.clone());
+        std::fs::set_permissions(&want, std::fs::Permissions::from_mode(initial)).unwrap();
+        let got = cache_dir(&StdProbe, &e).map(|c| c.path);
+        assert_eq!(got, Some(want.clone()), "initial {initial:o}");
+        assert_eq!(mode(&want), 0o700, "initial {initial:o}");
+    }
 }
 
 #[test]
@@ -214,18 +219,6 @@ fn tmp_dir_existing_own_dir_reset_to_0700() {
         assert_eq!(c.map(|c| c.path), Some(cand.clone()), "initial {initial:o}");
         assert_eq!(mode(&cand), 0o700, "initial {initial:o}");
     }
-}
-
-#[test]
-fn plain_unreadable_dir_reset_to_0700() {
-    let tmp = tempfile::tempdir().unwrap();
-    let e = env(tmp.path());
-    let want = tmp.path().join("xdg/mdroots");
-    std::fs::create_dir_all(&want).unwrap();
-    let _guard = RestorePerms(want.clone());
-    std::fs::set_permissions(&want, std::fs::Permissions::from_mode(0o000)).unwrap();
-    assert_eq!(cache_dir(&StdProbe, &e).unwrap().path, want);
-    assert_eq!(mode(&want), 0o700);
 }
 
 /// Make the write probe fail in `dir`: a dir sits where its file goes.

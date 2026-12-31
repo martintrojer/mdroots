@@ -513,6 +513,11 @@ fn markers_give_the_style_of_a_root_without_links() {
         style(&[(".obsidian/app.json", r#"{"useMarkdownLinks": true}"#)]),
         LinkStyle::MarkdownRelative { md_suffix: true }
     );
+    // Markers without a link config do not count as config.
+    assert_eq!(
+        style(&[(".marksman.toml", "")]),
+        LinkStyle::MarkdownRelative { md_suffix: true }
+    );
     // Once the notes have links, the vote beats the marker.
     assert_eq!(
         link_style(
@@ -648,14 +653,4 @@ fn explain_no_marker() {
     let s = explain(&c, &v);
     assert_eq!(rows(&s)[0], ("link style", "wiki-path", &Source::Vote));
     assert_eq!(rows(&s)[4], ("broken links", "error", &Source::Vote));
-}
-
-#[test]
-fn empty_root_defaults_to_markdown_with_suffix() {
-    // Markers without a link config do not count as config.
-    let env = FakeEnv::new(&[(".marksman.toml", "")]);
-    assert_eq!(
-        link_style(&detect(&env), &Vote::new().result()),
-        LinkStyle::MarkdownRelative { md_suffix: true }
-    );
 }

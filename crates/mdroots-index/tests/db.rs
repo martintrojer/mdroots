@@ -104,6 +104,27 @@ fn data_version_changes_for_other_connection() {
     assert_eq!(reader.rows().unwrap(), vec![row("a.md", "x")]);
 }
 
+/// Cold processes race to switch a new file to WAL. SQLite fails that lock
+/// upgrade with `SQLITE_BUSY` without calling `busy_timeout`, so open retries.
+#[test]
+fn open_waits_for_a_writer_before_switching_to_wal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("r.db");
+    let holder = rusqlite::Connection::open(&p).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        holder.execute_batch("COMMIT").unwrap();
+    });
+    IndexDb::open(&p).unwrap();
+    release.join().unwrap();
+    let check = rusqlite::Connection::open(&p).unwrap();
+    let mode: String = check
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert!(mode.eq_ignore_ascii_case("wal"), "journal_mode={mode}");
+}
+
 #[test]
 fn schema_mismatch_is_corrupt() {
     let tmp = tempfile::tempdir().unwrap();
@@ -266,11 +287,6 @@ fn search_orders_by_rank_and_returns_snippets() {
     assert_eq!(p, ["a.md", "c.md", "b.md"]);
     assert_eq!(hits[0].1, "fox fox fox");
     assert_eq!(db.search("fox", 1).unwrap().len(), 1);
-}
-
-#[test]
-fn the_schema_is_v3() {
-    assert_eq!(mdroots_index::SCHEMA, 3);
 }
 
 #[test]

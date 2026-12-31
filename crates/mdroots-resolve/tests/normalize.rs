@@ -30,7 +30,10 @@ fn parsing_table() {
         ("../up.md", "../up", None, None),
         ("my%20note.md", "my note", None, None),
         ("caf%C3%A9.md", "café", None, None),
+        // A drive letter is a path, not a scheme.
         ("C:/dos.md", "C:/dos", None, None),
+        ("C:\\x", "C:/x", None, None),
+        ("C:/x", "C:/x", None, None),
         ("https://example.com/a#b", "", None, Some("https")),
         ("http://x.org", "", None, Some("http")),
         ("mailto:me@x.org", "", None, Some("mailto")),
@@ -72,15 +75,6 @@ fn scheme_and_percent_decode_helpers() {
     assert_eq!(percent_decode("%4"), "%4");
     assert_eq!(percent_decode("%zz"), "%zz");
     assert_eq!(percent_decode("%ff"), "\u{fffd}");
-}
-
-#[test]
-fn drive_letters_are_paths() {
-    for raw in ["C:\\x", "C:/x"] {
-        let got = n(raw);
-        assert_eq!(got.scheme, None, "{raw}");
-        assert_eq!(got.key, "C:/x", "{raw}");
-    }
 }
 
 #[test]

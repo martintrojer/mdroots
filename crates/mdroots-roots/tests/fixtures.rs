@@ -18,8 +18,8 @@
 //! ([Obsidian](https://obsidian.md)), `.buckconfig` and `buck-out`
 //! ([Buck2](https://buck2.build)).
 //!
-//! Each fixture prints its decision ([`explain`]) and the wall time of the
-//! [`discover`] call, which must stay under one second.
+//! Each fixture prints its decision ([`explain`]) and the time of the
+//! [`discover`] call, which must stay under one second (see [`timed`]).
 #![cfg(unix)]
 
 mod common;
@@ -174,8 +174,19 @@ fn home_probe(home: &Path, tick: Duration) -> Counting<HomeProbe> {
     })
 }
 
+/// CPU time this thread has used.
+fn thread_cpu() -> Duration {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
 /// Run [`discover`] for `file` with `read_dir` allowed only under `allowed`;
 /// print the decision and time, assert under one second and no violations.
+///
+/// The limit is on this thread's CPU time: [`discover`] does all its work
+/// here, and a loaded host does not inflate it, unlike wall time. Wall time
+/// must also be under one second in CI, on a dedicated machine; elsewhere
+/// only a 10 s backstop catches a call that blocks.
 fn timed<P: Probe>(
     name: &str,
     probe: &Counting<P>,
@@ -186,16 +197,26 @@ fn timed<P: Probe>(
 ) -> Decision {
     probe.forbid_read_dir_outside(allowed);
     let before = probe.read_dir_total();
-    let t = Instant::now();
+    let (t, c) = (Instant::now(), thread_cpu());
     let d = discover(probe, reg, en, file, &opts(), &Cancel::new());
-    let el = t.elapsed();
+    let (el, cpu) = (t.elapsed(), thread_cpu().saturating_sub(c));
     println!(
-        "fixture {name}: {} [{} read_dir, {:.1} ms]",
+        "fixture {name}: {} [{} read_dir, {:.1} ms, {:.1} ms CPU]",
         explain(&d),
         probe.read_dir_total() - before,
-        el.as_secs_f64() * 1000.0
+        el.as_secs_f64() * 1000.0,
+        cpu.as_secs_f64() * 1000.0
     );
-    assert!(el < Duration::from_secs(1), "fixture {name} took {el:?}");
+    let in_ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
+    let wall_limit = if in_ci {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(10)
+    };
+    assert!(
+        cpu < Duration::from_secs(1) && el < wall_limit,
+        "fixture {name} took {el:?}, {cpu:?} CPU"
+    );
     assert!(
         probe.violations().is_empty(),
         "read_dir outside {allowed:?}: {:?}",

@@ -57,7 +57,7 @@ One writer per root (the flock reconciler), readers never write, no daemon (D3).
 1. **The DB is a cache.** The open buffer and a `stat` are authoritative. The DB may vanish at any time, including when the OS purges the cache dir.
 2. **Small committed transactions**: ≤ 200 files or ≤ 50 ms per batch. No "index complete" state; a cancelled or killed reconcile leaves only whole batches.
 3. **Single writer.** Only the reconciler writes. Peers serve, in memory, the DB's content, files they re-read and their own unsaved buffers.
-4. **Every write transaction is `BEGIN IMMEDIATE`** with `busy_timeout` 2 s: a deferred read-then-write transaction gets `SQLITE_BUSY` at once, ignoring `busy_timeout`. WAL mode, `synchronous=NORMAL`.
+4. **Every write transaction is `BEGIN IMMEDIATE`** with `busy_timeout` 2 s: a deferred read-then-write transaction gets `SQLITE_BUSY` at once, ignoring `busy_timeout`. WAL mode, `synchronous=NORMAL`. Switching a new file to WAL is a lock upgrade that SQLite also fails at once, so open retries it for up to the same 2 s.
 5. **Unchanged files are never opened.** Their bytes come from the DB.
 
 ### 1.2 Schema
@@ -222,7 +222,7 @@ Common: `nvim file.md` then `:q` after 2 s, CI, commit-message editors.
 | File restored with older mtime | new inode or newer ctime → re-read; new bytes → upsert (fixture 17) |
 | Reconciler killed or cancelled mid-batch | the open transaction rolls back; committed batches stay; the next reconciler re-stats every file |
 | Reconciler stopped (SIGSTOP) | peers still open and answer from the DB without waiting (fixture 18). Stale-reconciler warning: [planned](#background-work) |
-| `SQLITE_BUSY` | `busy_timeout` 2 s on every connection |
+| `SQLITE_BUSY` | `busy_timeout` 2 s on every connection; the switch to WAL, which skips it, is retried for 2 s (cold herd) |
 | Cache dir deleted under a running process | the next process recreates it as reconciler; the old one serves from memory (fixture 16) |
 | Different schema | separate files by name (`<id>.v2.db`, `<id>.v3.db`); a file with a different `meta.schema` is `Corrupt`. GC deletes old-schema files (§1.7) |
 | DB corruption | the reconciler runs `PRAGMA quick_check` on opening the DB or taking it over on promotion. On failure, or `Corrupt` from opening or mid-sync, it builds a new generation `<id>.v3-<gen8>.db` (`gen8` = first 8 hex digits of its new `meta.generation`), fills it, and writes it to the registry's `db_file` only after that first sync succeeds. The corrupt file is never renamed or unlinked while open; GC deletes it later. A peer opening a corrupt file serves from an empty in-memory stand-in (like a peer of an empty DB); `open_for` never fails. On `refresh` and `refresh_paths` every process re-reads the registry row and reopens if it names another file ([roots §7](roots.md#7-fixtures), fixture 15) |

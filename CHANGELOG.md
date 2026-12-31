@@ -4,6 +4,13 @@ All crates share one version. `mdroots` (the library) and `mdroots-cli` (the
 `mdroots` binary) are the public crates; the `mdroots-*` crates they depend
 on are internal and pinned to the exact version.
 
+## Unreleased
+
+- **Processes starting at once on an empty cache** no longer fail with
+  `database is locked`, or silently run with an in-memory index. Switching a
+  new SQLite file to WAL skips `busy_timeout`, so opening the registry and a
+  root's DB now retries it.
+
 ## 0.4.3
 
 - **Major performance release** across LSP, CLI, core indexing, syntax,

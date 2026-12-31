@@ -277,20 +277,6 @@ fn binary_files_are_skipped() {
 }
 
 #[test]
-fn cancelled_open_fails() {
-    let c = Cancel::new();
-    c.cancel();
-    let err = MemStore::open(
-        Arc::new(MemFs::new().with_file("a.md", "")),
-        PathBuf::from("/"),
-        &c,
-    )
-    .err()
-    .unwrap();
-    assert_eq!(err.kind(), ErrorKind::Cancelled);
-}
-
-#[test]
 fn anchors_are_checked_separately_from_file_status() {
     let mut s = mem(MemFs::new()
         .with_file(
@@ -537,14 +523,24 @@ fn dataless_tool_config_is_not_read() {
 }
 
 #[test]
-fn cancelled_open_files_fails() {
+fn cancelled_opens_fail() {
     let c = Cancel::new();
     c.cancel();
     let fs = Recording::new(MemFs::new().with_file("a.md", ""));
-    let err = MemStore::open_files(fs.clone(), PathBuf::from("/"), vec!["a.md".into()], &[], &c)
-        .err()
-        .unwrap();
-    assert_eq!(err.kind(), ErrorKind::Cancelled);
+    let root = PathBuf::from("/");
+    for (how, result) in [
+        ("open", MemStore::open(fs.clone(), root.clone(), &c)),
+        (
+            "open_files",
+            MemStore::open_files(fs.clone(), root.clone(), vec!["a.md".into()], &[], &c),
+        ),
+        (
+            "from_contents",
+            MemStore::from_contents(fs.clone(), root.clone(), contents(&[("a.md", b"")]), &c),
+        ),
+    ] {
+        assert_eq!(result.err().unwrap().kind(), ErrorKind::Cancelled, "{how}");
+    }
     assert!(fs.read_paths().is_empty());
 }
 
@@ -597,26 +593,6 @@ fn from_contents_parses_given_bytes_without_reading_notes() {
     assert_eq!(fs.read_paths(), [PathBuf::from("/.zk/config.toml")]);
     assert!(s.conventions().dead_link_severity.is_some());
     assert_eq!(fs.read_dirs.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn cancelled_from_contents_fails() {
-    let c = Cancel::new();
-    c.cancel();
-    let fs = Recording::new(MemFs::new());
-    let err = MemStore::from_contents(fs, PathBuf::from("/"), contents(&[("a.md", b"")]), &c)
-        .err()
-        .unwrap();
-    assert_eq!(err.kind(), ErrorKind::Cancelled);
-}
-
-#[test]
-fn valid_rel_rejects_empty_absolute_and_dot_components() {
-    use mdroots_core::valid_rel;
-    assert!(valid_rel("a.md") && valid_rel("d/b.md"));
-    for bad in ["", "/a.md", "./a.md", "d/../a.md", "d//b.md", "d/b.md/"] {
-        assert!(!valid_rel(bad), "{bad}");
-    }
 }
 
 fn change(p: &str, b: Option<&[u8]>) -> (String, Option<Arc<[u8]>>) {

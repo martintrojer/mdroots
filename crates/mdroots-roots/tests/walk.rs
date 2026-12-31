@@ -318,18 +318,6 @@ fn rate_check_aborts_slow_fs_only() {
 }
 
 #[test]
-fn small_fast_walk_is_never_rate_aborted() {
-    // 4 dirs at 8 ms finish in 32 ms, before the 50-dir / 100 ms window:
-    // a walk that short is fast enough whatever its median, so one slow
-    // listing (cold cache, loaded machine) does not make a small repo lazy.
-    let slow = wide(3).read_dir_cost(ROOT, Duration::from_millis(8));
-    let (out, _) = run_default(slow);
-    assert_eq!(out.abort, None);
-    assert_eq!(out.md.len(), 3);
-    assert_eq!(out.stats.ms_per_dir, Some(8.0));
-}
-
-#[test]
 fn one_read_dir_per_visited_dir() {
     let fake = FakeProbe::new()
         .file("/n/a/x.md", "")
@@ -545,14 +533,19 @@ fn one_slow_listing_never_rate_aborts() {
 
 #[test]
 fn small_root_on_a_loaded_machine_is_never_rate_aborted() {
-    // 10 dirs at 15 ms (a loaded machine): the walk passes 100 ms after 7
+    // (note dirs, ms per listing). 4 dirs at 8 ms finish in 32 ms, before the
+    // 50-dir / 100 ms window: a walk that short is fast enough whatever its
+    // median. 10 dirs at 15 ms (a loaded machine) pass 100 ms after 7
     // listings with a 15 ms median, but a root under 50 dirs is never
     // rate-aborted; the wall budget bounds it.
-    let slow = wide(9).read_dir_cost(ROOT, Duration::from_millis(15));
-    let (out, _) = run_default(slow);
-    assert_eq!(out.abort, None);
-    assert_eq!(out.stats.dirs, 10);
-    assert_eq!(out.stats.ms_per_dir, Some(15.0));
+    for (n, ms) in [(3, 8), (9, 15)] {
+        let slow = wide(n).read_dir_cost(ROOT, Duration::from_millis(ms));
+        let (out, _) = run_default(slow);
+        assert_eq!(out.abort, None, "{n} dirs");
+        assert_eq!(out.md.len(), n);
+        assert_eq!(out.stats.dirs, n + 1);
+        assert_eq!(out.stats.ms_per_dir, Some(ms as f64));
+    }
 }
 
 #[cfg(unix)]

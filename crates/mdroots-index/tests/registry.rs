@@ -100,20 +100,17 @@ fn overlap_rejected_both_ways() {
 
 #[test]
 fn nested_marker_root_allowed_nearest_wins() {
-    let (_t, mut reg) = fresh();
-    reg.insert(zk("/nb")).unwrap();
-    reg.insert(git("/nb/proj")).unwrap();
-    assert_eq!(found(&reg, "/nb/proj/docs/a.md"), Some("/nb/proj".into()));
-    assert_eq!(found(&reg, "/nb/a.md"), Some("/nb".into()));
-}
-
-#[test]
-fn outer_after_inner_marker_nesting_allowed() {
-    let (_t, mut reg) = fresh();
-    reg.insert(git("/nb/proj")).unwrap();
-    reg.insert(zk("/nb")).unwrap();
-    assert_eq!(found(&reg, "/nb/other/a.md"), Some("/nb".into()));
-    assert_eq!(found(&reg, "/nb/proj/a.md"), Some("/nb/proj".into()));
+    // Either insertion order: outer first, or inner first.
+    for roots in [[zk("/nb"), git("/nb/proj")], [git("/nb/proj"), zk("/nb")]] {
+        let (_t, mut reg) = fresh();
+        for r in roots {
+            reg.insert(r).unwrap();
+        }
+        assert_eq!(found(&reg, "/nb/proj/docs/a.md"), Some("/nb/proj".into()));
+        assert_eq!(found(&reg, "/nb/proj/a.md"), Some("/nb/proj".into()));
+        assert_eq!(found(&reg, "/nb/other/a.md"), Some("/nb".into()));
+        assert_eq!(found(&reg, "/nb/a.md"), Some("/nb".into()));
+    }
 }
 
 #[test]
@@ -387,6 +384,28 @@ fn rows_persist_across_reopen() {
     let reg = SqliteRegistry::open(&db_path(&tmp)).unwrap();
     assert_eq!(reg.all(), std::slice::from_ref(&r));
     assert_eq!(reg.db_file(&r.root_id).as_deref(), Some("r.v1.db"));
+}
+
+/// A cold registry another process is still writing: the switch to WAL
+/// waits for it, rather than failing (and leaving this process uncached).
+#[test]
+fn open_waits_for_a_writer_before_switching_to_wal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = db_path(&tmp);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let holder = rusqlite::Connection::open(&p).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let release = thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(200));
+        holder.execute_batch("COMMIT").unwrap();
+    });
+    SqliteRegistry::open(&p).unwrap();
+    release.join().unwrap();
+    let check = rusqlite::Connection::open(&p).unwrap();
+    let mode: String = check
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert!(mode.eq_ignore_ascii_case("wal"), "journal_mode={mode}");
 }
 
 #[test]
