@@ -241,12 +241,24 @@ impl Vault {
     }
 
     fn uri(&self, rel: &str) -> String {
-        format!("file://{}", self.dir.join(rel).display())
+        file_uri(&self.dir.join(rel))
     }
 
     fn read(&self, rel: &str) -> String {
         fs::read_to_string(self.dir.join(rel)).unwrap()
     }
+}
+
+fn file_uri(path: &Path) -> String {
+    let mut s = String::from("file://");
+    for &b in path.to_str().unwrap().as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            s.push(b as char);
+        } else {
+            s.push_str(&format!("%{b:02X}"));
+        }
+    }
+    s
 }
 
 fn copy_dir(src: &Path, dst: &Path) {
@@ -2775,7 +2787,7 @@ fn query_paths_and_exclude_accept_a_missing_path_through_a_symlink() {
     let tmp = tempfile::tempdir().unwrap();
     let alias = tmp.path().join("alias");
     std::os::unix::fs::symlink(&v.dir, &alias).unwrap();
-    let gone = format!("file://{}/gone.md", alias.display());
+    let gone = file_uri(&alias.join("gone.md"));
     let r = found(&mut c, &uri, json!({ "paths": [&gone] }));
     assert!(r.is_empty(), "{r:?}");
     let r = found(&mut c, &uri, json!({ "tag": ["y"], "exclude": [gone] }));
