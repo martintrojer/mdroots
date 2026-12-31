@@ -73,29 +73,6 @@ fn severity_follows_resolved_share() {
 }
 
 #[test]
-fn zk_dead_link_config_wins() {
-    let zk = |v: &str| {
-        vault(50, 50).with_file(
-            ".zk/config.toml",
-            &format!("[lsp.diagnostics]\ndead-link = \"{v}\"\n"),
-        )
-    };
-    let s = mem(zk("error"));
-    let p = DiagnosticPolicy::for_store(&s, false);
-    assert_eq!(p.broken, Some(Severity::Error));
-    assert!(
-        p.diagnostics(&s, "index.md")
-            .iter()
-            .all(|d| d.severity == Severity::Error)
-    );
-
-    let s = mem(zk("none"));
-    let p = DiagnosticPolicy::for_store(&s, false);
-    assert_eq!(p.broken, None);
-    assert!(p.diagnostics(&s, "index.md").is_empty());
-}
-
-#[test]
 fn broken_anchor() {
     let fs = MemFs::new()
         .with_file("t.md", "# Intro\n\npara ^blk\n")
@@ -214,20 +191,28 @@ fn lazy_share_ignores_wiki_stems() {
 
 #[test]
 fn sorted_by_start() {
-    let src = "---\ntitle: [unclosed\n---\n[[gone]] [x](t.md#nope)\n";
-    let fs = MemFs::new()
-        .with_file("t.md", "# T\n")
-        .with_file("a.md", src);
-    let d = diags(fs, false, "a.md");
-    assert_eq!(
-        codes(&d),
-        [
-            DiagCode::InvalidFrontmatter,
-            DiagCode::BrokenLink,
-            DiagCode::BrokenAnchor
-        ]
-    );
-    assert!(d.is_sorted_by_key(|d| d.range.start));
+    for (src, want) in [
+        (
+            "---\ntitle: [unclosed\n---\n[[gone]] [x](t.md#nope)\n",
+            &[
+                DiagCode::InvalidFrontmatter,
+                DiagCode::BrokenLink,
+                DiagCode::BrokenAnchor,
+            ][..],
+        ),
+        // A key collision sorts before a broken link.
+        (
+            "---\nTitle: A\ntitle: B\n---\n[[gone]]\n",
+            &[DiagCode::FrontmatterKeyCollision, DiagCode::BrokenLink],
+        ),
+    ] {
+        let fs = MemFs::new()
+            .with_file("t.md", "# T\n")
+            .with_file("a.md", src);
+        let d = diags(fs, false, "a.md");
+        assert_eq!(codes(&d), want);
+        assert!(d.is_sorted_by_key(|d| d.range.start));
+    }
 }
 
 #[test]
@@ -405,16 +390,6 @@ fn no_key_collision_for_dates_placeholders_duplicates_or_no_frontmatter() {
 }
 
 #[test]
-fn key_collision_sorts_before_a_broken_link() {
-    let src = "---\nTitle: A\ntitle: B\n---\n[[gone]]\n";
-    let d = diags(MemFs::new().with_file("a.md", src), false, "a.md");
-    assert_eq!(
-        codes(&d),
-        [DiagCode::FrontmatterKeyCollision, DiagCode::BrokenLink]
-    );
-}
-
-#[test]
 fn reporting_policy_matches_policy_across_all_dead_link_configs() {
     let cases: [(&str, Option<&str>, Option<Severity>); 6] = [
         ("unconfigured", None, None),
@@ -466,6 +441,18 @@ fn reporting_policy_matches_policy_across_all_dead_link_configs() {
                 );
                 // `policy()` and `for_store()` must still populate `resolved_share`.
                 assert!(full.resolved_share.is_some(), "{label} lazy={lazy}");
+            }
+
+            // The pinned severity beats the 50% resolved share (a hint).
+            if !lazy && cfg.is_some() {
+                let d = full.diagnostics(&s, "index.md");
+                match expected_pinned_broken {
+                    None => assert!(d.is_empty(), "{label}: {d:?}"),
+                    Some(sev) => assert!(
+                        !d.is_empty() && d.iter().all(|d| d.severity == sev),
+                        "{label}: {d:?}"
+                    ),
+                }
             }
 
             for rel in s.files() {

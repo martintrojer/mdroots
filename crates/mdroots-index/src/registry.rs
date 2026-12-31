@@ -19,7 +19,6 @@
 //! across processes.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use mdroots_core::{Error, ErrorKind};
 use mdroots_roots::registry::{
@@ -28,7 +27,7 @@ use mdroots_roots::registry::{
 use mdroots_roots::walk::WalkStats;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::db::sql_err;
+use crate::db::{enter_wal, sql_err};
 
 /// Registry schema version, stored in `meta.schema`.
 const SCHEMA: u32 = 1;
@@ -238,11 +237,7 @@ impl SqliteRegistry {
             crate::create_private_dir(parent)?;
         }
         let mut conn = Connection::open(path).map_err(sql_err)?;
-        // Before WAL: switching the journal mode needs a lock another
-        // process may briefly hold.
-        conn.busy_timeout(Duration::from_secs(2)).map_err(sql_err)?;
-        conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))
-            .map_err(sql_err)?;
+        enter_wal(&conn).map_err(sql_err)?;
         conn.execute_batch("PRAGMA synchronous=NORMAL;")
             .map_err(sql_err)?;
         let tx = conn

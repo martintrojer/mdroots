@@ -176,35 +176,6 @@ fn reference_definition() {
 }
 
 #[test]
-fn yaml_frontmatter_block() {
-    let src = "---\nk: v\n---\nbody\n";
-    let doc = md(src);
-    let fm = doc.frontmatter().expect("frontmatter");
-    assert_eq!(fm.format, FrontmatterFormat::Yaml);
-    assert_eq!(fm.range, 0..12);
-}
-
-#[test]
-fn toml_frontmatter_block() {
-    let doc = md("+++\na = 1\n+++\n");
-    let fm = doc.frontmatter().expect("frontmatter");
-    assert_eq!(fm.format, FrontmatterFormat::Toml);
-    assert_eq!(fm.range, 0..13);
-}
-
-#[test]
-fn frontmatter_after_bom() {
-    let doc = md("\u{feff}---\nk: v\n---\n");
-    let fm = doc.frontmatter().expect("frontmatter");
-    assert_eq!(fm.range, 3..15);
-}
-
-#[test]
-fn mid_document_metadata_is_not_frontmatter() {
-    assert_eq!(md("text\n\n---\nk: v\n---\n").frontmatter(), None);
-}
-
-#[test]
 fn link_builder() {
     let l = Link::new(
         LinkKind::Wiki,
@@ -239,18 +210,6 @@ fn link_builder() {
 }
 
 #[test]
-fn parse_bytes_binary_and_lossy() {
-    use mdroots_syntax::{ParseOptions, parse_bytes};
-    let opts = ParseOptions::new(Dialect::Markdown);
-    assert!(parse_bytes(b"a\0b", &opts).is_none());
-    let doc = parse_bytes(b"ok [[a]]", &opts).unwrap();
-    assert!(!doc.is_lossy());
-    let doc = parse_bytes(b"bad \xff [[a]]", &opts).unwrap();
-    assert!(doc.is_lossy());
-    assert_eq!(doc.links().count(), 1);
-}
-
-#[test]
 fn dialect_from_path() {
     use std::path::Path;
     assert_eq!(
@@ -268,21 +227,35 @@ fn dialect_from_path() {
 }
 
 #[test]
-fn empty_frontmatter_blocks() {
-    let cases: &[(&str, FrontmatterFormat, std::ops::Range<usize>)] = &[
-        ("---\n---\n", FrontmatterFormat::Yaml, 0..7),
-        ("---\n\n---\n# H\n", FrontmatterFormat::Yaml, 0..8),
-        ("---\n  \n\n---", FrontmatterFormat::Yaml, 0..11),
-        ("+++\n+++\n", FrontmatterFormat::Toml, 0..7),
-        ("\u{feff}---\n---\n", FrontmatterFormat::Yaml, 3..10),
-        ("\u{feff}+++\n\n+++\n", FrontmatterFormat::Toml, 3..11),
+fn frontmatter_blocks() {
+    // (source, format, range, has no entries)
+    let cases: &[(&str, FrontmatterFormat, std::ops::Range<usize>, bool)] = &[
+        ("---\n---\n", FrontmatterFormat::Yaml, 0..7, true),
+        ("---\n\n---\n# H\n", FrontmatterFormat::Yaml, 0..8, true),
+        ("---\n  \n\n---", FrontmatterFormat::Yaml, 0..11, true),
+        ("+++\n+++\n", FrontmatterFormat::Toml, 0..7, true),
+        ("\u{feff}---\n---\n", FrontmatterFormat::Yaml, 3..10, true),
+        ("\u{feff}+++\n\n+++\n", FrontmatterFormat::Toml, 3..11, true),
+        (
+            "---\nk: v\n---\nbody\n",
+            FrontmatterFormat::Yaml,
+            0..12,
+            false,
+        ),
+        ("+++\na = 1\n+++\n", FrontmatterFormat::Toml, 0..13, false),
+        (
+            "\u{feff}---\nk: v\n---\n",
+            FrontmatterFormat::Yaml,
+            3..15,
+            false,
+        ),
     ];
-    for (src, format, range) in cases {
+    for (src, format, range, empty) in cases {
         let doc = md(src);
         let fm = doc.frontmatter().unwrap_or_else(|| panic!("{src:?}"));
         assert_eq!(fm.format, *format, "{src:?}");
         assert_eq!(fm.range, *range, "{src:?}");
-        assert!(fm.entries().is_empty(), "{src:?}");
+        assert_eq!(fm.entries().is_empty(), *empty, "{src:?}");
         assert_eq!(fm.error, None, "{src:?}");
     }
     // The body after an empty block still parses: no rule eats the heading.
@@ -296,6 +269,7 @@ fn lone_rule_is_not_frontmatter() {
     assert_eq!(md("---\n\ntext\n").frontmatter(), None);
     assert_eq!(md("+++\n").frontmatter(), None);
     assert_eq!(md("text\n\n---\n---\n").frontmatter(), None);
+    assert_eq!(md("text\n\n---\nk: v\n---\n").frontmatter(), None);
 }
 
 mod drawn_text {

@@ -47,7 +47,7 @@
 
           buildInputs = [ sqlite ];
 
-          # Full test suite runs in CI via nix develop.
+          # Full test suite runs in CI's check jobs (scripts/check.sh).
           doCheck = false;
 
           postInstall = ''

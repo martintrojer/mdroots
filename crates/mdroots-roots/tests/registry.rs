@@ -95,20 +95,17 @@ fn overlap_rejected_both_ways() {
 
 #[test]
 fn nested_marker_root_allowed_nearest_wins() {
-    let mut reg = MemRegistry::new();
-    reg.insert(zk("/nb")).unwrap();
-    reg.insert(git("/nb/proj")).unwrap();
-    assert_eq!(found(&reg, "/nb/proj/docs/a.md"), Some("/nb/proj".into()));
-    assert_eq!(found(&reg, "/nb/a.md"), Some("/nb".into()));
-}
-
-#[test]
-fn outer_after_inner_marker_nesting_allowed() {
-    let mut reg = MemRegistry::new();
-    reg.insert(git("/nb/proj")).unwrap();
-    reg.insert(zk("/nb")).unwrap();
-    assert_eq!(found(&reg, "/nb/other/a.md"), Some("/nb".into()));
-    assert_eq!(found(&reg, "/nb/proj/a.md"), Some("/nb/proj".into()));
+    // Either insertion order: outer first, or inner first.
+    for roots in [[zk("/nb"), git("/nb/proj")], [git("/nb/proj"), zk("/nb")]] {
+        let mut reg = MemRegistry::new();
+        for r in roots {
+            reg.insert(r).unwrap();
+        }
+        assert_eq!(found(&reg, "/nb/proj/docs/a.md"), Some("/nb/proj".into()));
+        assert_eq!(found(&reg, "/nb/proj/a.md"), Some("/nb/proj".into()));
+        assert_eq!(found(&reg, "/nb/other/a.md"), Some("/nb".into()));
+        assert_eq!(found(&reg, "/nb/a.md"), Some("/nb".into()));
+    }
 }
 
 #[test]
@@ -202,21 +199,13 @@ fn lookup_valid_rejects_missing_marker() {
 }
 
 #[test]
-fn lookup_valid_rejects_dev_change() {
-    let probe = FakeProbe::new().dir("/r/.git").mount("/r", mi("apfs", 7));
-    let mut reg = MemRegistry::new();
-    reg.insert(git("/r")).unwrap();
-    assert_eq!(lookup_valid(&reg, &probe, Path::new("/r/a.md")), None);
-}
-
-#[test]
-fn lookup_valid_rejects_fs_type_change() {
-    let probe = FakeProbe::new()
-        .dir("/r/.git")
-        .mount("/r", mi("edenfs:", 1));
-    let mut reg = MemRegistry::new();
-    reg.insert(git("/r")).unwrap();
-    assert_eq!(lookup_valid(&reg, &probe, Path::new("/r/a.md")), None);
+fn lookup_valid_rejects_dev_or_fs_type_change() {
+    for mount in [mi("apfs", 7), mi("edenfs:", 1)] {
+        let probe = FakeProbe::new().dir("/r/.git").mount("/r", mount);
+        let mut reg = MemRegistry::new();
+        reg.insert(git("/r")).unwrap();
+        assert_eq!(lookup_valid(&reg, &probe, Path::new("/r/a.md")), None);
+    }
 }
 
 #[test]

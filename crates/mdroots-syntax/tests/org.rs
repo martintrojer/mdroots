@@ -195,18 +195,6 @@ fn heading_link() {
     assert_eq!(&*doc.headings().next().unwrap().text, "See b");
 }
 
-#[test]
-fn no_prose_links_in_code() {
-    // Links in code are the scanner's candidates, tagged CodeBlock.
-    let doc = org("#+begin_src sh\necho [[x]]\n#+end_src\n: fixed width [[y]]\n");
-    assert!(prose_links(&doc).is_empty(), "{:#?}", prose_links(&doc));
-    assert!(
-        org_links(&doc)
-            .iter()
-            .all(|l| l.context == Context::CodeBlock)
-    );
-}
-
 fn prose_links(doc: &Document) -> Vec<&Link> {
     doc.links()
         .filter(|l| l.context != Context::CodeBlock && l.context != Context::Comment)

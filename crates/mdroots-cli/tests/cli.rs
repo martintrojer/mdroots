@@ -112,19 +112,11 @@ fn redact_ms(s: &str) -> String {
 }
 
 #[test]
-fn no_args_prints_usage_and_exits_2() {
-    let v = Vault::corpus("zk-min");
-    let r = v.run(&[]);
-    assert_eq!(r.code, 2);
-    assert!(r.stdout.is_empty());
-    assert!(r.stderr.starts_with("usage: mdroots"), "{}", r.stderr);
-}
-
-#[test]
 fn help_and_unknown_args_print_usage_and_exit_2() {
     let v = Vault::corpus("zk-min");
     for args in [
         &["--help"][..],
+        &[],
         &["-h"],
         &["check", "-h"],
         &["frobnicate"],
@@ -141,6 +133,7 @@ fn help_and_unknown_args_print_usage_and_exit_2() {
     ] {
         let r = v.run(args);
         assert_eq!(r.code, 2, "{args:?}");
+        assert!(r.stdout.is_empty(), "{args:?}");
         assert!(
             r.stderr.starts_with("usage: mdroots"),
             "{args:?}: {}",
@@ -325,33 +318,6 @@ fn check_quiet_drops_the_summary() {
 }
 
 #[test]
-fn check_with_zk_dead_link_error_exits_1() {
-    let v = Vault::corpus("zk-min");
-    v.write(
-        ".zk/config.toml",
-        "[note]\nfilename = \"{{id}}\"\n[lsp.diagnostics]\ndead-link = \"error\"\n",
-    );
-    let r = v.run(&["check", "--quiet"]);
-    assert_eq!(r.code, 1);
-    assert_eq!(
-        r.stdout,
-        "broken.md:3:16: error: broken link: missing-note\n"
-    );
-}
-
-#[test]
-fn check_with_zk_dead_link_none_exits_0() {
-    let v = Vault::corpus("zk-min");
-    v.write(
-        ".zk/config.toml",
-        "[note]\nfilename = \"{{id}}\"\n[lsp.diagnostics]\ndead-link = \"none\"\n",
-    );
-    let r = v.run(&["check"]);
-    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
-    assert_eq!(r.stdout, "");
-}
-
-#[test]
 fn check_where_every_link_is_broken_reports_hints_and_exits_0() {
     // 0% of links resolve: the vault does not use this link style, so a
     // broken link is only a hint.
@@ -369,19 +335,6 @@ fn check_where_every_link_is_broken_reports_hints_and_exits_0() {
 }
 
 #[test]
-fn check_counts_columns_in_characters() {
-    let v = Vault::corpus("zk-min");
-    // After `😀 日本 `: 5 characters, 11 bytes. Still 4 of 5 links resolve.
-    v.write("broken.md", "# Broken\n\n😀 日本 [nowhere](missing-note)\n");
-    let r = v.run(&["check", "--quiet"]);
-    assert_eq!(r.code, 1);
-    assert_eq!(
-        r.stdout,
-        "broken.md:3:6: warning: broken link: missing-note\n"
-    );
-}
-
-#[test]
 fn check_on_unindexed_binary_md_exits_0() {
     let v = Vault::corpus("zk-min");
     std::fs::write(v.dir().join("bin.md"), b"not\0markdown").unwrap();
@@ -394,21 +347,32 @@ fn check_on_unindexed_binary_md_exits_0() {
 #[test]
 fn check_diagnostic_heavy_file_orders_by_line_and_col() {
     let v = Vault::corpus("zk-min");
-    v.write(
-        "broken.md",
-        "# Broken\n\n\
-         😀 [first](miss-1) and [second](miss-2)\n\
-         [third](miss-3) [fourth](miss-4)\n",
-    );
-    let r = v.run(&["check", "--quiet", "broken.md"]);
-    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
-    assert_eq!(
-        r.stdout,
-        "broken.md:3:3: hint: broken link: miss-1\n\
-         broken.md:3:23: hint: broken link: miss-2\n\
-         broken.md:4:1: hint: broken link: miss-3\n\
-         broken.md:4:17: hint: broken link: miss-4\n"
-    );
+    // (broken.md, args, exit code, stdout). Columns count characters: after
+    // `😀 日本 ` it is 5 characters, 11 bytes, and 4 of 5 links still resolve.
+    for (text, args, code, stdout) in [
+        (
+            "# Broken\n\n😀 日本 [nowhere](missing-note)\n",
+            &["check", "--quiet"][..],
+            1,
+            "broken.md:3:6: warning: broken link: missing-note\n",
+        ),
+        (
+            "# Broken\n\n\
+             😀 [first](miss-1) and [second](miss-2)\n\
+             [third](miss-3) [fourth](miss-4)\n",
+            &["check", "--quiet", "broken.md"],
+            0,
+            "broken.md:3:3: hint: broken link: miss-1\n\
+             broken.md:3:23: hint: broken link: miss-2\n\
+             broken.md:4:1: hint: broken link: miss-3\n\
+             broken.md:4:17: hint: broken link: miss-4\n",
+        ),
+    ] {
+        v.write("broken.md", text);
+        let r = v.run(args);
+        assert_eq!(r.code, code, "{}{}", r.stdout, r.stderr);
+        assert_eq!(r.stdout, stdout);
+    }
 }
 
 #[test]
@@ -744,6 +708,9 @@ fn notes_graph_filters() {
     // Filters combine.
     assert_eq!(notes(&v, &["--orphan", "-L", "c.md"]), Vec::<String>::new());
     assert_eq!(notes(&v, &["-l", "b.md", "-t", "index"]), ["hub.md"]);
+    // Repeats all apply: hub links a, b and sub/t; c only b; s only a.
+    assert_eq!(notes(&v, &["-l", "a.md", "-l", "b.md"]), ["hub.md"]);
+    assert_eq!(notes(&v, &["-L", "hub.md", "-L", "c.md"]), ["b.md"]);
 }
 
 #[test]
@@ -770,24 +737,33 @@ fn notes_path_is_a_filter_in_the_whole_notebook() {
 
 #[test]
 fn notes_tag_expressions() {
+    // a: project, draft; b: project; sub/s: project; hub: index
     let v = graph_vault();
-    assert_eq!(notes(&v, &["-t", "project"]), ["a.md", "b.md", "sub/s.md"]);
-    assert_eq!(
-        notes(&v, &["-t", "#PROJECT, NOT draft"]),
-        ["b.md", "sub/s.md"]
-    );
-    assert_eq!(notes(&v, &["-t", "index OR draft"]), ["a.md", "hub.md"]);
-    assert_eq!(
-        notes(&v, &["-t", "pro*", "-t", "-draft"]),
-        ["b.md", "sub/s.md"]
-    );
-    assert_eq!(notes(&v, &["--tagless"]), ["c.md", "lone.md", "sub/t.md"]);
-    let r = run_cached(&v, &v.dir(), &["notes", "--tag", "a OR -b"]);
-    assert_eq!(r.code, 2);
-    assert_eq!(
-        r.stderr,
-        "mdroots: --tag: column 6: cannot negate a tag in an OR group\n"
-    );
+    for (args, want) in [
+        (&["-t", "project"][..], &["a.md", "b.md", "sub/s.md"][..]),
+        (&["-t", "#PROJECT, NOT draft"], &["b.md", "sub/s.md"]),
+        (&["-t", "index OR draft"], &["a.md", "hub.md"]),
+        (&["-t", "pro*", "-t", "-draft"], &["b.md", "sub/s.md"]),
+        (&["--tagless"], &["c.md", "lone.md", "sub/t.md"]),
+        (&["-t", "project AND draft"], &["a.md"]),
+        (&["-t", "project AND NOT draft"], &["b.md", "sub/s.md"]),
+        (&["-t", "(index)"], &["hub.md"]),
+        (&["-t", "(index OR draft), NOT project"], &["hub.md"]),
+    ] {
+        assert_eq!(notes(&v, args), want, "{args:?}");
+    }
+    for (flag, expr, err) in [
+        (
+            "--tag",
+            "a OR -b",
+            "column 6: cannot negate a tag in an OR group",
+        ),
+        ("-t", "(index", "column 6: expected )"),
+    ] {
+        let r = run_cached(&v, &v.dir(), &["notes", flag, expr]);
+        assert_eq!(r.code, 2, "{flag} {expr}");
+        assert_eq!(r.stderr, format!("mdroots: {flag}: {err}\n"));
+    }
 }
 
 #[test]
@@ -908,6 +884,8 @@ fn notes_formats() {
     // An empty json result is still an array.
     let r = run_cached(&v, &v.dir(), &["notes", "-f", "json", "-t", "nope"]);
     assert_eq!((r.code, r.stdout.as_str()), (0, "[]\n"));
+    let r = run_cached(&v, &v.dir(), &["notes", "-f", "json", "-0", "-t", "nope"]);
+    assert_eq!((r.code, r.stdout.as_str()), (0, "[]\0"));
 }
 
 #[test]
@@ -929,6 +907,11 @@ fn notes_and_tags_exit_0_without_results_and_2_on_usage_errors() {
     for args in [
         &["notes", "--bogus"][..],
         &["notes", "-t"],
+        // A flag where a value belongs.
+        &["notes", "-t", "--orphan"],
+        &["notes", "-m", "--orphan"],
+        &["notes", "--sort"],
+        &["notes", "-l", "-L", "a.md"],
         &["notes", "-f", "yaml"],
         &["tags", "--sort", "size"],
         &["tags", "--format"],
@@ -1004,7 +987,18 @@ fn check_fail_on_sets_the_exit_threshold() {
     for (level, code) in [("warning", 1), ("error", 1), ("never", 0)] {
         let r = v.run(&["check", "--fail-on", level, "--quiet"]);
         assert_eq!(r.code, code, "{level}");
+        assert_eq!(
+            r.stdout,
+            "broken.md:3:16: error: broken link: missing-note\n"
+        );
     }
+    v.write(
+        ".zk/config.toml",
+        "[note]\nfilename = \"{{id}}\"\n[lsp.diagnostics]\ndead-link = \"none\"\n",
+    );
+    let r = v.run(&["check"]);
+    assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+    assert_eq!(r.stdout, "");
 }
 
 #[test]
@@ -1050,59 +1044,6 @@ fn roots_prints_settings_and_their_sources() {
             "broken links: error (zk .zk/config.toml dead-link)",
         ]
     );
-}
-
-#[test]
-fn notes_repeated_link_filters_all_apply() {
-    let v = graph_vault();
-    // hub.md links a, b and sub/t; c links only b; s links only a.
-    assert_eq!(notes(&v, &["-l", "a.md", "-l", "b.md"]), ["hub.md"]);
-    assert_eq!(notes(&v, &["-L", "hub.md", "-L", "c.md"]), ["b.md"]);
-}
-
-#[test]
-fn notes_a_flag_where_a_value_belongs_is_a_usage_error() {
-    let v = graph_vault();
-    for args in [
-        &["notes", "-t", "--orphan"][..],
-        &["notes", "-m", "--orphan"],
-        &["notes", "--sort"],
-        &["notes", "-l", "-L", "a.md"],
-    ] {
-        let r = run_cached(&v, &v.dir(), args);
-        assert_eq!(r.code, 2, "{args:?}: {}", r.stdout);
-    }
-}
-
-#[test]
-fn notes_delimiter0_ends_json_with_nul() {
-    let v = graph_vault();
-    let r = run_cached(
-        &v,
-        &v.dir(),
-        &["notes", "-f", "json", "-0", "-t", "nonexistent"],
-    );
-    assert_eq!(r.code, 0);
-    assert_eq!(r.stdout, "[]\0");
-}
-
-#[test]
-fn notes_tag_expressions_take_and_and_parentheses() {
-    let v = graph_vault();
-    // a: project, draft; b: project; sub/s: project; hub: index
-    assert_eq!(notes(&v, &["-t", "project AND draft"]), ["a.md"]);
-    assert_eq!(
-        notes(&v, &["-t", "project AND NOT draft"]),
-        ["b.md", "sub/s.md"]
-    );
-    assert_eq!(notes(&v, &["-t", "(index)"]), ["hub.md"]);
-    assert_eq!(
-        notes(&v, &["-t", "(index OR draft), NOT project"]),
-        ["hub.md"]
-    );
-    let r = run_cached(&v, &v.dir(), &["notes", "-t", "(index"]);
-    assert_eq!(r.code, 2);
-    assert_eq!(r.stderr, "mdroots: -t: column 6: expected )\n");
 }
 
 #[test]

@@ -192,29 +192,6 @@ fn cancel_stops_the_search() {
     assert_eq!(e.kind(), ErrorKind::Cancelled);
 }
 
-#[test]
-fn accents_fold_in_both_paths_and_the_line_is_the_first_match() {
-    let (tmp, dir) = zkvault();
-    let note = dir.join("accent.md");
-    fs::write(
-        &note,
-        "# Heading only\n\ntext\n\nA visit to the Café today.\n",
-    )
-    .unwrap();
-    for opts in [
-        std_opts().cache_dir(tmp.path().join("cache")),
-        std_opts().index(IndexMode::Memory),
-    ] {
-        let ws = Workspace::open_for(&note, opts).unwrap();
-        let hits: Vec<Hit> = search(&ws, "cafe")
-            .into_iter()
-            .filter(|h| h.path == note)
-            .collect();
-        assert_eq!(hits.len(), 1, "role {:?}", ws.role());
-        assert_eq!(hits[0].line, 4, "role {:?}", ws.role());
-    }
-}
-
 /// The naive scan folds like FTS5's `unicode61 remove_diacritics 2`: a
 /// combining diacritic (U+0300..U+0331) is dropped without splitting the
 /// token, a letter folds only to an ASCII base (kana keep their dakuten),
@@ -224,7 +201,10 @@ fn the_db_and_the_naive_scan_fold_alike() {
     let (tmp, dir) = zkvault();
     let notes = [
         ("fold/decomposed.md", "cafe\u{301}s\n"),
-        ("fold/precomposed.md", "Café crème\n"),
+        (
+            "fold/precomposed.md",
+            "# Heading only\n\ntext\n\nCafé crème\n",
+        ),
         ("fold/kana.md", "ガ\n"),
         ("fold/kana-decomposed.md", "カ\u{3099}\n"),
         ("fold/overline.md", "a\u{305}b\n"),
@@ -263,6 +243,16 @@ fn the_db_and_the_naive_scan_fold_alike() {
         let want: BTreeSet<String> = want.iter().map(|s| s.to_string()).collect();
         assert_eq!(d, want, "db {q:?}");
         assert_eq!(m, want, "memory {q:?}");
+    }
+    // The hit is the first matching line, not the first line.
+    let precomposed = dir.join("fold/precomposed.md");
+    for (ws, how) in [(&db, "db"), (&mem, "memory")] {
+        let hits: Vec<Hit> = search(ws, "cafe")
+            .into_iter()
+            .filter(|h| h.path == precomposed)
+            .collect();
+        assert_eq!(hits.len(), 1, "{how}");
+        assert_eq!(hits[0].line, 4, "{how}");
     }
 }
 

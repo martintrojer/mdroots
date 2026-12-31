@@ -332,20 +332,6 @@ fn tie_is_ambiguous_ordered_by_distance() {
 }
 
 #[test]
-fn piped_wiki_falls_back_to_the_right_side() {
-    let root = Root::new(&["a.md", "target.md"], &[]);
-    let l = wiki("shown text").with_label("target");
-    assert_eq!(
-        hit(&root.r("a.md", &l)),
-        (vec!["target.md"], Some(FileRelative), Resolved)
-    );
-    // Left side wins when it resolves.
-    let root = Root::new(&["a.md", "target.md", "left.md"], &[]);
-    let l = wiki("left").with_label("target");
-    assert_eq!(hit(&root.r("a.md", &l)).0, vec!["left.md"]);
-}
-
-#[test]
 fn dotdot_escaping_the_root_is_not_file_relative() {
     let root = Root::new(&["a.md", "x.md"], &[]);
     let r = root.r("a.md", &md("../x.md"));
@@ -636,35 +622,57 @@ fn dialect_transform_collects_ties_within_step() {
 }
 
 #[test]
-fn piped_wiki_falls_back_to_unindexed_right_side() {
-    let root = Root::new(&["from.md"], &["target.md"]);
-    let l = wiki("missing").with_label("target");
-    assert_eq!(
-        hit(&root.r("from.md", &l)),
-        (vec!["target.md"], None, Unindexed)
-    );
-}
-
-#[test]
 fn piped_wiki_precedence() {
-    // Right indexed beats left unindexed.
-    let root = Root::new(&["from.md", "right.md"], &["left.md"]);
-    let l = wiki("left").with_label("right");
-    assert_eq!(
-        hit(&root.r("from.md", &l)),
-        (vec!["right.md"], Some(FileRelative), Resolved)
-    );
-    // Left unindexed beats right unindexed.
-    let root = Root::new(&["from.md"], &["left.md", "right.md"]);
-    let l = wiki("left").with_label("right");
-    assert_eq!(
-        hit(&root.r("from.md", &l)),
-        (vec!["left.md"], None, Unindexed)
-    );
-    // Neither side anywhere: Broken.
-    let root = Root::new(&["from.md"], &[]);
-    let l = wiki("left").with_label("right");
-    assert_eq!(hit(&root.r("from.md", &l)), (vec![], None, Broken));
+    // (indexed, on disk only, left, right, expected)
+    let rows: &[(&[&str], &[&str], &str, &str, _)] = &[
+        // Left missing: the right side.
+        (
+            &["from.md", "target.md"],
+            &[],
+            "shown text",
+            "target",
+            (vec!["target.md"], Some(FileRelative), Resolved),
+        ),
+        // Left side wins when it resolves.
+        (
+            &["from.md", "target.md", "left.md"],
+            &[],
+            "left",
+            "target",
+            (vec!["left.md"], Some(FileRelative), Resolved),
+        ),
+        // Left missing: an unindexed right side.
+        (
+            &["from.md"],
+            &["target.md"],
+            "missing",
+            "target",
+            (vec!["target.md"], None, Unindexed),
+        ),
+        // Right indexed beats left unindexed.
+        (
+            &["from.md", "right.md"],
+            &["left.md"],
+            "left",
+            "right",
+            (vec!["right.md"], Some(FileRelative), Resolved),
+        ),
+        // Left unindexed beats right unindexed.
+        (
+            &["from.md"],
+            &["left.md", "right.md"],
+            "left",
+            "right",
+            (vec!["left.md"], None, Unindexed),
+        ),
+        // Neither side anywhere.
+        (&["from.md"], &[], "left", "right", (vec![], None, Broken)),
+    ];
+    for (indexed, on_disk, left, right, want) in rows {
+        let root = Root::new(indexed, on_disk);
+        let l = wiki(left).with_label(right);
+        assert_eq!(&hit(&root.r("from.md", &l)), want, "[[{left}|{right}]]");
+    }
 }
 
 #[test]

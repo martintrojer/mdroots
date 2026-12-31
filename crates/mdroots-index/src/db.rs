@@ -25,6 +25,9 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, pa
 /// different schemas never share a file.
 pub const SCHEMA: u32 = 3;
 
+/// How long a connection waits for a lock another process holds.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// `change_log` keeps this many newest entries. Nothing reads the log yet:
 /// peers re-stat every row on each sync.
 const CHANGE_LOG_KEEP: i64 = 10_000;
@@ -123,6 +126,36 @@ pub(crate) fn new_generation() -> String {
     format!("{:016x}", h.finish())
 }
 
+/// Set `busy_timeout`, then switch `conn` to WAL if it is not already.
+///
+/// The switch upgrades a read lock, which SQLite fails with `SQLITE_BUSY` at
+/// once, without calling the busy handler. Processes that start together on a
+/// new file all try it, so retry for as long as `busy_timeout` would wait.
+pub(crate) fn enter_wal(conn: &Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    let attempt = || -> rusqlite::Result<()> {
+        let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?;
+        }
+        Ok(())
+    };
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    let mut pause = Duration::from_millis(1);
+    loop {
+        match attempt() {
+            Err(e)
+                if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+}
+
 fn now_ms() -> i64 {
     let d = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -186,14 +219,7 @@ impl IndexDb {
     }
 
     fn init(mut conn: Connection, generation: &str) -> Result<IndexDb, Error> {
-        conn.busy_timeout(Duration::from_secs(2)).map_err(sql_err)?;
-        let mode: String = conn
-            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-            .map_err(sql_err)?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))
-                .map_err(sql_err)?;
-        }
+        enter_wal(&conn).map_err(sql_err)?;
         conn.execute_batch(
             "PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;

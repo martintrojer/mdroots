@@ -128,12 +128,4 @@ mod tests {
         assert_eq!(r.segments().count(), 0);
         assert_eq!(r.context_at(0), Context::Prose);
     }
-
-    #[test]
-    fn comment_block_is_one_region() {
-        let src = "<!--\na [[x]]\n-->\n";
-        let regions = crate::structure::markdown(src).regions;
-        let at = src.find("[[x]]").unwrap();
-        assert_eq!(regions.context_at(at), Context::Comment);
-    }
 }

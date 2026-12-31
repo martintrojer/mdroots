@@ -442,39 +442,25 @@ fn git_worktree_file_points_at_its_index() {
 }
 
 #[test]
-fn fresh_git_init_without_index_is_walked() {
-    let f = FakeProbe::new()
-        .home("/h")
-        .dir("/h/q/.git")
-        .file("/h/q/a.md", "");
-    let probe = Counting::new(f);
-    let d = run(
-        &probe,
-        &mut MemRegistry::new(),
-        &NoEnumerator,
-        "/h/q/a.md",
-        &["/h/q"],
-    );
-    assert_eq!(d.mode, RootMode::Vcs);
-    assert_eq!(d.md, strs(&["a.md"]));
-}
-
-#[test]
-fn non_git_vcs_is_walked() {
-    let f = FakeProbe::new()
-        .home("/h")
-        .dir("/h/hg/.hg")
-        .file("/h/hg/a.md", "");
-    let probe = Counting::new(f);
-    let d = run(
-        &probe,
-        &mut MemRegistry::new(),
-        &NoEnumerator,
-        "/h/hg/a.md",
-        &["/h/hg"],
-    );
-    assert_eq!(d.mode, RootMode::Vcs);
-    assert_eq!(d.md, strs(&["a.md"]));
+fn vcs_without_a_git_index_is_walked() {
+    // A fresh `git init` (no index yet) and a non-git VCS.
+    for (root, marker) in [("/h/q", ".git"), ("/h/hg", ".hg")] {
+        let note = format!("{root}/a.md");
+        let f = FakeProbe::new()
+            .home("/h")
+            .dir(format!("{root}/{marker}"))
+            .file(&note, "");
+        let probe = Counting::new(f);
+        let d = run(
+            &probe,
+            &mut MemRegistry::new(),
+            &NoEnumerator,
+            &note,
+            &[root],
+        );
+        assert_eq!(d.mode, RootMode::Vcs, "{marker}");
+        assert_eq!(d.md, strs(&["a.md"]), "{marker}");
+    }
 }
 
 #[test]

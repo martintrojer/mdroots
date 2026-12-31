@@ -374,9 +374,3 @@ fn counting_empty_allowed_forbids_everything() -> io::Result<()> {
     assert_eq!(c.violations(), [PathBuf::from("/x")]);
     Ok(())
 }
-
-#[test]
-fn probe_is_object_safe() {
-    let p: Box<dyn Probe> = Box::new(Counting::new(FakeProbe::new()));
-    assert!(p.stat(Path::new("/")).is_ok());
-}

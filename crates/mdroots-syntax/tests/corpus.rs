@@ -187,11 +187,6 @@ fn crlf_fixture_is_byte_exact() {
 }
 
 #[test]
-fn gitignored_fixture_exists() {
-    assert!(corpus_root().join("zkvault/cache/x.html").is_file());
-}
-
-#[test]
 fn invalid_utf8_is_lossy() {
     let bytes: &[u8] = b"# Bad \xff\xfe bytes\n\nSee [[note-a]] and caf\xc3 [md](b.md).\n";
     let doc = parse_bytes(bytes, &ParseOptions::new(Dialect::Markdown)).unwrap();

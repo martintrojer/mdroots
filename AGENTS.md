@@ -11,7 +11,7 @@
 Record each gate run in the task note (`GATE: commit tree command scope`, `RESULT: exit duration counts skips`, `CONDITIONS: host, git, load, cache`).
 
 Test notes:
-- `FS_LOCK` in `crates/mdroots-roots/tests/fixtures.rs` stays: it guards the real-time 1 s check on each discover call. Under `cargo test` it serialises the fixtures binary; under nextest it is a no-op.
+- `FS_LOCK` in `crates/mdroots-roots/tests/fixtures.rs` stays: it guards the 1 s check on each discover call (thread CPU time everywhere, wall time too when `CI` is set). Under `cargo test` it serialises the fixtures binary; under nextest it is a no-op.
 - The slowest tests write thousands of files (`fixture_03`, `fixture_02`; their sizes come from the spec). File creation, not discovery, sets their time.
 - Proptest's RNG crates build at opt-level 1 (`Cargo.toml`); workspace crates keep the plain dev profile.
 
