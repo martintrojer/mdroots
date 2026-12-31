@@ -685,16 +685,16 @@ fn org_heading_id_resolves_to_the_file() {
         hit(&root.r("a.org", &org("id:section-uuid", "section-uuid", None))),
         (vec!["b.org"], Some(Id), Resolved)
     );
-    // Keys are deduplicated after folding, in first-seen order.
+    // Keys are deduplicated after folding, in first-seen order (heading IDs before filename ID).
     let src = ":PROPERTIES:\n:ID: Abc-1\n:END:\n* S\n:PROPERTIES:\n:ID: Sec-1\n:END:\n\
                * T\n:PROPERTIES:\n:ID: abc-1\n:END:\n";
-    let keys = mdroots_resolve::doc_keys("o.org", &parse(src, Dialect::Org), false);
+    let keys = mdroots_resolve::doc_keys("202101011200-o.org", &parse(src, Dialect::Org), false);
     let ids: Vec<&str> = keys
         .iter()
         .filter(|(k, _)| *k == KeyKind::Id)
         .map(|(_, v)| v.as_str())
         .collect();
-    assert_eq!(ids, ["abc-1", "sec-1"]);
+    assert_eq!(ids, ["abc-1", "sec-1", "202101011200"]);
     // A markdown `{#id}` heading attribute is an anchor, not a document id.
     let keys = mdroots_resolve::doc_keys(
         "m.md",
@@ -874,13 +874,20 @@ fn lazy_ladder_step_parity_all_dialects_and_case_folding() {
         (vec!["idnote.org"], Some(Id), Resolved)
     );
 
-    // Site-rooted, extensionless, under docs_dir
-    let root = Root::new(&["index.md", "docs/guide/intro.md"], &[]);
+    // Site-rooted, extensionless, under docs_dir + SitePath
+    let mut root = Root::new(&["index.md", "docs/guide/intro.md", "content/blog.md"], &[]);
+    root.keys = root
+        .keys
+        .with(KeyKind::SitePath, "custom/post", "content/blog.md");
     let mut ctx = root.ctx();
     ctx.docs_dir = Some("docs");
     assert_eq!(
         hit(&resolve("index.md", &md("/guide/intro"), &ctx)),
         (vec!["docs/guide/intro.md"], Some(SiteRooted), Resolved)
+    );
+    assert_eq!(
+        hit(&resolve("index.md", &md("/custom/post"), &ctx)),
+        (vec!["content/blog.md"], Some(SiteRooted), Resolved)
     );
 
     // Logseq %2F namespaces
