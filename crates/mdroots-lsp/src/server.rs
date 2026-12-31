@@ -102,8 +102,6 @@ pub(crate) struct Server {
     queue: VecDeque<Message>,
     /// Ids of queued requests the client cancelled.
     cancelled: HashSet<RequestId>,
-    /// The request being handled and its token.
-    current: Option<(RequestId, Cancel)>,
     /// URI string -> when its debounced diagnostics are due.
     due: HashMap<String, Instant>,
     shutdown: bool,
@@ -177,23 +175,13 @@ impl Server {
             "capabilities": capabilities(enc),
             "serverInfo": { "name": "mdroots", "version": env!("CARGO_PKG_VERSION") },
         });
-        let watch_dynamic = params
-            .pointer("/capabilities/workspace/didChangeWatchedFiles/dynamicRegistration")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let lens_refresh = params
-            .pointer("/capabilities/workspace/codeLens/refreshSupport")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let progress = params
-            .pointer("/capabilities/window/workDoneProgress")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let flag = |path: &str| params.pointer(path).and_then(Value::as_bool) == Some(true);
         let mut server = Server::closed(conn, opts);
-        server.progress = progress;
+        server.progress = flag("/capabilities/window/workDoneProgress");
         server.enc = enc;
-        server.watch_dynamic = watch_dynamic;
-        server.lens_refresh = lens_refresh;
+        server.watch_dynamic =
+            flag("/capabilities/workspace/didChangeWatchedFiles/dynamicRegistration");
+        server.lens_refresh = flag("/capabilities/workspace/codeLens/refreshSupport");
         // `initialize_finish` waits for `initialized`, so the watcher is
         // registered here rather than in the message loop.
         match server.conn.initialize_finish(id, result) {
@@ -215,7 +203,6 @@ impl Server {
             docs: HashMap::new(),
             queue: VecDeque::new(),
             cancelled: HashSet::new(),
-            current: None,
             due: HashMap::new(),
             shutdown: false,
             apply_seq: 0,
@@ -318,11 +305,9 @@ impl Server {
         }
     }
 
-    /// Reads every message already sent into the queue, applying cancels:
-    /// queued requests are marked, the running one has its token set. A
-    /// `didChange` also cancels the queued requests on that document,
-    /// which would otherwise answer on stale text. Long handlers may call
-    /// this between steps.
+    /// Reads every message already sent into the queue, marking cancelled
+    /// requests. A `didChange` also cancels the queued requests on that
+    /// document, which would otherwise answer on stale text.
     fn drain(&mut self) {
         loop {
             match self.conn.receiver.try_recv() {
@@ -334,12 +319,7 @@ impl Server {
                         NumberOrString::Number(n) => n.into(),
                         NumberOrString::String(s) => s.into(),
                     };
-                    match &self.current {
-                        Some((cur, cancel)) if *cur == id => cancel.cancel(),
-                        _ => {
-                            self.cancelled.insert(id);
-                        }
-                    }
+                    self.cancelled.insert(id);
                 }
                 Ok(Message::Notification(n)) if n.method == "textDocument/didChange" => {
                     if let Some(uri) = n
@@ -390,9 +370,7 @@ impl Server {
             return self.reply_err(req.id, ErrorCode::RequestCanceled, "cancelled");
         }
         let cancel = Cancel::new();
-        self.current = Some((req.id.clone(), cancel.clone()));
         let result = self.dispatch(&req, &cancel);
-        self.current = None;
         match result {
             Some(Ok(v)) => self.send(Response::new_ok(req.id, v).into()),
             Some(Err(Fail::Lib(e))) if e.kind() == ErrorKind::Cancelled => {
@@ -577,11 +555,7 @@ impl Server {
     ) -> Result<Value, Fail> {
         let r = self.with_doc(uri, cancel, f);
         if let Err(Fail::Failed(m)) = &r {
-            let params = ShowMessageParams {
-                typ: MessageType::ERROR,
-                message: m.clone(),
-            };
-            self.send(Notification::new("window/showMessage".to_owned(), params).into());
+            self.show_message(MessageType::ERROR, m.clone());
         }
         r
     }
@@ -633,11 +607,7 @@ impl Server {
             "mdroots.info" => {
                 let info = self.with_doc(arg(0), cancel, |c| Ok(json!(info(c.ws))))?;
                 if let Some(msg) = info.as_str() {
-                    let params = ShowMessageParams {
-                        typ: MessageType::INFO,
-                        message: msg.to_owned(),
-                    };
-                    self.send(Notification::new("window/showMessage".to_owned(), params).into());
+                    self.show_message(MessageType::INFO, msg.to_owned());
                 }
                 Ok(info)
             }
@@ -647,8 +617,8 @@ impl Server {
             }
             "mdroots.related" => self.graph_command(arg(0), cancel, features::related),
             "mdroots.query" => {
-                let req = query::Request::parse(p.arguments.get(1))?;
-                self.graph_command(arg(0), cancel, |c| query::run(c, req))
+                let q = query::parse(p.arguments.get(1))?;
+                self.graph_command(arg(0), cancel, |c| query::run(c, q))
             }
             "mdroots.search" => {
                 let query = arg(1)
@@ -1078,12 +1048,13 @@ impl Server {
             self.send_progress(&token, begin);
         } else if !self.indexing_shown {
             self.indexing_shown = true;
-            let params = ShowMessageParams {
-                typ: MessageType::INFO,
-                message: format!("{title}\u{2026}"),
-            };
-            self.send(Notification::new("window/showMessage".to_owned(), params).into());
+            self.show_message(MessageType::INFO, format!("{title}\u{2026}"));
         }
+    }
+
+    fn show_message(&self, typ: MessageType, message: String) {
+        let params = ShowMessageParams { typ, message };
+        self.send(Notification::new("window/showMessage".to_owned(), params).into());
     }
 
     fn send_progress(&self, token: &str, value: Value) {

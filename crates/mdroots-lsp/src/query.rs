@@ -11,11 +11,6 @@ use serde_json::{Map, Value};
 use crate::features::{Ctx, Fail, graph_fail, note_locations};
 use crate::uri;
 
-/// A query as sent, checked for shape but not yet against the notebook.
-pub(crate) struct Request {
-    q: NoteQuery,
-}
-
 fn bad(field: &str, why: impl std::fmt::Display) -> Fail {
     Fail::Params(format!("mdroots.query: {field}: {why}"))
 }
@@ -81,78 +76,82 @@ impl Span {
     }
 }
 
-impl Request {
-    /// `None` (or `null`) is the empty query.
-    pub(crate) fn parse(arg: Option<&Value>) -> Result<Request, Fail> {
-        let empty = Map::new();
-        let obj = match arg {
-            None | Some(Value::Null) => &empty,
-            Some(Value::Object(o)) => o,
-            Some(_) => return Err(bad("argument", "expected an object")),
-        };
-        let now = SystemTime::now();
-        let date = |f: &str, v: &Value| -> Result<SystemTime, Fail> {
-            parse_date(string(f, v)?, now).map_err(|e| bad(f, e))
-        };
-        let mut q = NoteQuery::default();
-        let (mut created, mut modified) = (Span::default(), Span::default());
-        for (field, v) in obj {
-            let f = field.as_str();
-            match f {
-                "paths" => q.paths = uris(f, v)?,
-                "exclude" => q.exclude = uris(f, v)?,
-                "linkTo" => q.link_to = uris(f, v)?,
-                "linkedBy" => q.linked_by = uris(f, v)?,
-                "related" => q.related = uris(f, v)?,
-                "tag" => {
-                    for e in array(f, v)? {
-                        q.tag
-                            .push(TagExpr::parse(string(f, e)?).map_err(|e| bad(f, e))?);
-                    }
+/// The query as sent, checked for shape but not yet against the notebook.
+/// `None` (or `null`) is the empty query.
+pub(crate) fn parse(arg: Option<&Value>) -> Result<NoteQuery, Fail> {
+    let empty = Map::new();
+    let obj = match arg {
+        None | Some(Value::Null) => &empty,
+        Some(Value::Object(o)) => o,
+        Some(_) => return Err(bad("argument", "expected an object")),
+    };
+    let now = SystemTime::now();
+    let date = |f: &str, v: &Value| -> Result<SystemTime, Fail> {
+        parse_date(string(f, v)?, now).map_err(|e| bad(f, e))
+    };
+    let mut q = NoteQuery::default();
+    let (mut created, mut modified) = (Span::default(), Span::default());
+    for (field, v) in obj {
+        let f = field.as_str();
+        match f {
+            "paths" => q.paths = uris(f, v)?,
+            "exclude" => q.exclude = uris(f, v)?,
+            "linkTo" => q.link_to = uris(f, v)?,
+            "linkedBy" => q.linked_by = uris(f, v)?,
+            "related" => q.related = uris(f, v)?,
+            "tag" => {
+                for e in array(f, v)? {
+                    q.tag
+                        .push(TagExpr::parse(string(f, e)?).map_err(|e| bad(f, e))?);
                 }
-                "match" => q.matching = Some(string(f, v)?.to_owned()),
-                "tagless" => q.tagless = boolean(f, v)?,
-                "orphan" => q.orphan = boolean(f, v)?,
-                "missingBacklink" => q.missing_backlink = boolean(f, v)?,
-                "created" | "modified" => {
-                    let (start, end) = day_range(string(f, v)?, now).map_err(|e| bad(f, e))?;
-                    let span = if f == "created" {
-                        &mut created
-                    } else {
-                        &mut modified
-                    };
-                    span.after(start);
-                    span.before(end);
-                }
-                "createdAfter" => created.after(date(f, v)?),
-                "createdBefore" => created.before(date(f, v)?),
-                "modifiedAfter" => modified.after(date(f, v)?),
-                "modifiedBefore" => modified.before(date(f, v)?),
-                "sort" => q.sort = Some(parse_sort(string(f, v)?).map_err(|e| bad(f, e))?),
-                "limit" => {
-                    let n = v
-                        .as_u64()
-                        .ok_or_else(|| bad(f, "expected a non-negative integer"))?;
-                    q.limit = Some(usize::try_from(n).unwrap_or(usize::MAX));
-                }
-                _ => return Err(bad(f, "unknown field")),
             }
+            "match" => q.matching = Some(string(f, v)?.to_owned()),
+            "tagless" => q.tagless = boolean(f, v)?,
+            "orphan" => q.orphan = boolean(f, v)?,
+            "missingBacklink" => q.missing_backlink = boolean(f, v)?,
+            "created" | "modified" => {
+                let (start, end) = day_range(string(f, v)?, now).map_err(|e| bad(f, e))?;
+                let span = if f == "created" {
+                    &mut created
+                } else {
+                    &mut modified
+                };
+                span.after(start);
+                span.before(end);
+            }
+            "createdAfter" => created.after(date(f, v)?),
+            "createdBefore" => created.before(date(f, v)?),
+            "modifiedAfter" => modified.after(date(f, v)?),
+            "modifiedBefore" => modified.before(date(f, v)?),
+            "sort" => q.sort = Some(parse_sort(string(f, v)?).map_err(|e| bad(f, e))?),
+            "limit" => {
+                let n = v
+                    .as_u64()
+                    .ok_or_else(|| bad(f, "expected a non-negative integer"))?;
+                q.limit = Some(usize::try_from(n).unwrap_or(usize::MAX));
+            }
+            _ => return Err(bad(f, "unknown field")),
         }
-        (q.created_after, q.created_before) = (created.after, created.before);
-        (q.modified_after, q.modified_before) = (modified.after, modified.before);
-        Ok(Request { q })
     }
+    (q.created_after, q.created_before) = (created.after, created.before);
+    (q.modified_after, q.modified_before) = (modified.after, modified.before);
+    Ok(q)
 }
 
 /// Runs the query in `c`'s workspace: each note at line 0, its title as
 /// message, in the query's sort.
-pub(crate) fn run(c: &Ctx, req: Request) -> Result<Value, Fail> {
-    let mut q = req.q;
+pub(crate) fn run(c: &Ctx, mut q: NoteQuery) -> Result<Value, Fail> {
     let ws = c.ws;
     let root = ws.root().path;
     // A path that does not exist has `.` and `..` folded lexically, so
-    // `root/../x` does not pass for a path under the root.
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| fold_dots(p));
+    // `root/../x` does not pass for a path under the root, and then its
+    // existing ancestors resolved, so a symlink to the root does.
+    let canon = |p: &Path| {
+        std::fs::canonicalize(p).unwrap_or_else(|_| {
+            let folded = fold_dots(p);
+            ws.fs().canonicalize(&folded).unwrap_or(folded)
+        })
+    };
     for (field, paths) in [("paths", &mut q.paths), ("exclude", &mut q.exclude)] {
         for p in paths.iter_mut() {
             *p = canon(p);
